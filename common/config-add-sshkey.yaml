@@ -35,6 +35,7 @@
 
 - name: Create user and configure SSH key for it
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
 
   vars:

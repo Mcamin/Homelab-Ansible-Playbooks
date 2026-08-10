@@ -15,7 +15,8 @@
 # ansible-playbook -i inventory.ini ./common/maint-reboot.yaml -e "target_group=UbuntuServers"
 
 - name: Reboot machine
-  hosts: "{{ target_group | d('all') }}"
+  hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
 
   tasks:

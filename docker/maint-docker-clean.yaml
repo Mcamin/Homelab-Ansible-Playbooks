@@ -29,6 +29,7 @@
 
 - name: Clean Docker
   hosts: "{{ target_group | d('all') }}"
+  ignore_unreachable: true
 
   tasks:
     - name: Prune non-dangling Docker images

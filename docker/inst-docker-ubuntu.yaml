@@ -10,6 +10,7 @@
 
 - name: Install or update Docker Engine on Ubuntu
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
 
   vars:

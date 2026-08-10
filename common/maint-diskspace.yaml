@@ -18,6 +18,7 @@
 
 - name: Check disk space
   hosts: "{{ target_group | d('all') }}"
+  ignore_unreachable: true
   gather_facts: no
 
   vars:

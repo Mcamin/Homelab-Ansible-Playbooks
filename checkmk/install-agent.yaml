@@ -41,6 +41,7 @@
 
 - name: Install Checkmk agent on all hosts
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
 
   roles:

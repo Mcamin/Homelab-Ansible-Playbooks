@@ -27,6 +27,7 @@
 
 - name: Update and check OpenWrt router safely
   hosts: openwrt
+  ignore_unreachable: true
   gather_facts: no
   become: yes
 

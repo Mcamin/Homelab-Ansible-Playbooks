@@ -18,6 +18,7 @@
 
 - name: Check if system reboot is required
   hosts: "{{ target_group | d('all') }}"
+  ignore_unreachable: true
   become: true
   gather_facts: no
 

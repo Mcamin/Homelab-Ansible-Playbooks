@@ -18,6 +18,7 @@
 
 - name: Install core packages for virtual machines
   hosts: "{{ target_group | d('all') }}"
+  ignore_unreachable: true
   become: true
 
   tasks:

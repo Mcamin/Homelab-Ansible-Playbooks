@@ -13,6 +13,7 @@
 
 - name: Install zsh
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
   gather_facts: true
 

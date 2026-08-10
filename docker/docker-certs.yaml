@@ -39,6 +39,7 @@
 
 - name: Docker Certs
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: true
 
   vars:

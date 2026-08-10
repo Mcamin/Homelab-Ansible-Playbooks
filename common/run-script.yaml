@@ -41,6 +41,7 @@
 
 - name: Run remote shell script and send Telegram notification
   hosts: "{{ target_group | d([]) }}"
+  ignore_unreachable: true
   become: "{{ use_become | default(false) }}"
   vars:
     script_path: "{{ script_path }}"

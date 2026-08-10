@@ -17,6 +17,7 @@
 
 - name: Update and upgrade apt packages
   hosts: "{{ target_group | d('all') }}"
+  ignore_unreachable: true
   become: true
   become_method: sudo
   tasks:
