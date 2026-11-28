@@ -1,109 +1,101 @@
 ---
 # 🧩 Playbook: run-script.yaml
 # 📘 Description:
-# This playbook connects to one or more remote machines and executes a shell
-# script located at a user-specified path. The `become` (sudo) behavior is
-# controlled dynamically by a variable, allowing the same playbook to be used
-# for both privileged and non-privileged scripts.
-#
-# 🧠 Ideal for:
-# - Executing arbitrary maintenance or setup scripts remotely
-# - Controlling privilege escalation dynamically
-# - Receiving Telegram alerts for success or failure
-#
-# 🧰 Requirements:
-# - community.general collection (install with `ansible-galaxy collection install community.general`)
-# - Telegram bot token and chat ID set in Semaphore or inventory
+# Runs a shell script that already exists on the target host and sends ONE
+# summary (success or failure, with the end of the output).
 #
 # 🧩 Variables:
-#   target_group:          → Target host(s) or inventory group
-#   script_path:       → Full path to the .sh script on the remote host (e.g. /home/ubuntu/Scripts/update.sh)
-#   use_become:        → Whether to use sudo (true/false)
-#   telegram_token:    → Telegram bot token from BotFather
-#   telegram_chat_id:  → Telegram chat ID (user or group)
+#   target_group  host or group to run on (required, no default)
+#   script_path   absolute path of the script on the remote host (required)
+#   use_become    run with sudo (default: false)
+#   script_tail   number of output lines in the summary (default: 15)
 #
-# 🧪 Example Variables:
-#   target_group: ["192.168.108.101"]
-#   script_path: "/home/ubuntu/Scripts/backup.sh"
-#   use_become: true
-#   telegram_token: "123456789:ABCdefGhIjKlmNoPqRsTuVwxyz"
-#   telegram_chat_id: "123456789"
+# 🔧 Notes:
+# - The script runs with `bash` in its own directory.
+# - A failing script still produces a summary (block/rescue); the run then
+#   ends as failed.
+# - Hosts that are switched off are skipped and listed as skipped.
 #
-# ✅ Result:
-# - The script executes remotely (with or without sudo)
-# - Output and errors are logged
-# - Telegram message sent on success or failure
 # 🧠 Example usage:
-#  ansible-playbook -i inventory.ini ./common/run-script.yaml -e "target_group=UbuntuServers"
+# ansible-playbook -i inventory.yml ./common/run-script.yaml \
+#   -e target_group=worker-1 -e script_path=/opt/scripts/backup.sh -e use_become=true
 
-
-
-
-- name: Run remote shell script and send Telegram notification
-  hosts: "{{ target_group | d([]) }}"
-  ignore_unreachable: true
-  become: "{{ use_become | default(false) }}"
+- name: Reachability gate
+  ansible.builtin.import_playbook: reachability-gate.yaml
   vars:
-    script_path: "{{ script_path }}"
-    telegram_bot_token: "{{ lookup('env', 'TELEGRAM_BOT_TOKEN') }}"
-    telegram_chat_id: "{{ lookup('env', 'TELEGRAM_CHAT_ID') }}"
+    gate_default_target: "none_selected"
 
+- name: Run the script
+  hosts: gate_online
+  gather_facts: false
+  become: "{{ use_become | d(false) | bool }}"
   tasks:
-    # 🔍 Step 1: Verify that the script exists
-    - name: Check if the script exists on remote host
-      ansible.builtin.stat:
-        path: "{{ script_path }}"
-      register: script_status
+    - name: Check the input
+      ansible.builtin.assert:
+        that:
+          - script_path is defined
+          - script_path is match('^/')
+        fail_msg: "Set script_path to the absolute path of the script on the remote host."
 
-    # 🚫 Step 2: Stop if the script is missing
-    - name: Fail if script not found
+    - name: Run the script and record the result
+      block:
+        - name: Check that the script exists
+          ansible.builtin.stat:
+            path: "{{ script_path }}"
+          register: script_stat
+          failed_when: not script_stat.stat.exists
+
+        - name: Run the script
+          ansible.builtin.command:
+            cmd: "bash {{ script_path | quote }}"
+            chdir: "{{ script_path | dirname }}"
+          register: script_run
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            script_result:
+              ok: true
+              output: "{{ script_run.stdout_lines[-(script_tail | d(15) | int):] | join('\n') }}"
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            script_result:
+              ok: false
+              output: >-
+                {{ ((script_run.stderr_lines | d([])) + (script_run.stdout_lines | d([])))[-(script_tail | d(15) | int):] | join('\n')
+                   if script_run is defined
+                   else ('script not found: ' ~ script_path) if (script_stat.stat is defined and not script_stat.stat.exists)
+                   else ansible_failed_result.msg | d('unknown error') }}
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    run_hosts: "{{ groups['gate_online'] | d([]) | sort }}"
+    run_offline: "{{ groups['gate_offline'] | d([]) | sort }}"
+    run_failed: "{{ run_hosts | map('extract', hostvars) | selectattr('script_result', 'defined') | rejectattr('script_result.ok') | map(attribute='inventory_hostname') | list }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Script {{ script_path | d('?') | basename }}: {{ 'failed on ' ~ run_failed | join(', ') if run_failed | length > 0 else 'ok' }}"
+        notify_priority: "{{ 4 if run_failed | length > 0 else 3 }}"
+        notify_tags: "{{ ['x'] if run_failed | length > 0 else ['white_check_mark'] }}"
+        notify_message: |-
+          {% for h in run_hosts %}
+          {% set r = hostvars[h].script_result | d({'ok': false, 'output': 'no result, see the run log'}) %}
+          {{ '✅' if r.ok else '❌' }} {{ h }} · {{ script_path | d('?') }}
+          {{ r.output }}
+
+          {% endfor %}
+          {% for h in run_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
+
+    - name: End as failed when the script failed somewhere
       ansible.builtin.fail:
-        msg: "Script not found at {{ script_path }}"
-      when: not script_status.stat.exists
-
-    # ▶️ Step 3: Execute the script
-    - name: Run the script
-      ansible.builtin.shell: "bash {{ script_path }}"
-      args:
-        chdir: "{{ script_path | dirname }}"
-      register: script_output
-      changed_when: true
-
-   # 🟢 Step 4: Send Telegram message (success)
-    - name: Send Telegram success message via API
-      ansible.builtin.uri:
-        url: "https://api.telegram.org/bot{{ telegram_bot_token }}/sendMessage"
-        method: POST
-        body_format: json
-        body:
-          chat_id: "{{ telegram_chat_id }}"
-          text: |
-            ✅ *Script executed successfully on {{ inventory_hostname }}*
-            📜 Path: `{{ script_path }}`
-            🕒 Time: {{ ansible_date_time.iso8601 }}
- 
-            ```
-             {{ script_output.stdout | default('No output') }}
-            ```
-          parse_mode: "Markdown"
-        status_code: 200
-      when: script_output.rc == 0
-
-    # 🔴 Step 5: Send Telegram message (failure)
-    - name: Send Telegram failure message via API
-      ansible.builtin.uri:
-        url: "https://api.telegram.org/bot{{ telegram_bot_token }}/sendMessage"
-        method: POST
-        body_format: json
-        body:
-          chat_id: "{{ telegram_chat_id }}"
-          text: |
-            ✅ *Script executed successfully on {{ inventory_hostname }}*
-            📜 Path: `{{ script_path }}`
-            🕒 Time: {{ ansible_date_time.iso8601 }}
-            ```
-            {{ script_output.stderr | default('No output') }}
-            ```
-          parse_mode: "Markdown"
-        status_code: 200
-      when: script_output.rc != 0
+        msg: "The script failed on: {{ run_failed | join(', ') }}"
+      when: run_failed | length > 0
