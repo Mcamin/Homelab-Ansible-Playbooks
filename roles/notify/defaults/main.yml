@@ -1,0 +1,14 @@
+---
+# Where to publish. Extra vars win over the environment variables.
+notify_ntfy_server: "{{ lookup('ansible.builtin.env', 'NTFY_SERVER') }}"
+notify_ntfy_topic: "{{ lookup('ansible.builtin.env', 'NTFY_TOPIC') | default('ansible', true) }}"
+notify_ntfy_token: "{{ lookup('ansible.builtin.env', 'NTFY_TOKEN') }}"
+
+# What to publish. Playbooks set these before including the role.
+notify_title: Ansible
+notify_message: ""
+notify_priority: 3          # 1 min, 3 default, 4 high, 5 urgent
+notify_tags: []             # ntfy tags / emoji short codes, e.g. ["white_check_mark"]
+
+# ntfy limits a message to 4096 bytes; keep room for the title.
+notify_max_chars: 3800

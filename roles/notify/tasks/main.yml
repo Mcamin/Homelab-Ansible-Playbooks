@@ -1,0 +1,33 @@
+---
+# Publish one message to ntfy. A relay (for example an n8n workflow that
+# subscribes to the topic) can forward it to Telegram or elsewhere, so the
+# playbooks never talk to a chat service directly.
+- name: Send the summary to ntfy
+  ansible.builtin.uri:
+    url: "{{ notify_ntfy_server | regex_replace('/+$', '') }}"
+    method: POST
+    body_format: json
+    body:
+      topic: "{{ notify_ntfy_topic }}"
+      title: "{{ ('[dry run] ' if ansible_check_mode else '') ~ notify_title }}"
+      message: "{{ notify_message | truncate(notify_max_chars | int, true, '\n…(truncated, see the run log)') }}"
+      priority: "{{ notify_priority | int }}"
+      tags: "{{ notify_tags }}"
+    headers: "{{ {'Authorization': 'Bearer ' ~ notify_ntfy_token} if (notify_ntfy_token | length > 0) else {} }}"
+    status_code: 200
+  delegate_to: localhost
+  run_once: true
+  check_mode: false          # the summary of a dry run is still worth sending
+  when: notify_ntfy_server | length > 0
+  no_log: "{{ notify_ntfy_token | length > 0 }}"
+
+- name: Say why nothing was sent
+  ansible.builtin.debug:
+    msg: "notify_ntfy_server / NTFY_SERVER is not set, so the summary was only written to this log."
+  run_once: true
+  when: notify_ntfy_server | length == 0
+
+- name: Print the summary in the run log
+  ansible.builtin.debug:
+    msg: "{{ notify_title }}\n{{ notify_message }}"
+  run_once: true
