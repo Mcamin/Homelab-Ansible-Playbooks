@@ -16,7 +16,7 @@
 # ansible-playbook -i inventory.yml ./docker/inst-docker-ubuntu.yaml -e target_group=worker-1
 
 - name: Install Docker Engine on Ubuntu
-  hosts: "{{ target_group | d([]) }}"
+  hosts: "{{ target_group | d('none_selected', true) }}"
   ignore_unreachable: true
   become: true
 

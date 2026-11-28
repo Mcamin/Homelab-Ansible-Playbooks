@@ -34,7 +34,7 @@
 #   - target_group: Inventory group or hosts to apply changes to
 
 - name: Create user and configure SSH key for it
-  hosts: "{{ target_group | d([]) }}"
+  hosts: "{{ target_group | d('none_selected', true) }}"
   ignore_unreachable: true
   become: true
 

@@ -13,10 +13,10 @@
 # - Compatible with Debian/Ubuntu systems using `apt`.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.ini ./proxmox/inst-vm-core.yaml -e "target_group=VMs"
+# ansible-playbook -i inventory.yml ./proxmox/inst-vm-core.yaml -e target_group=worker-1
 
 - name: Install core packages for virtual machines
-  hosts: "{{ target_group | d('all') }}"
+  hosts: "{{ target_group | d('none_selected', true) }}"
   ignore_unreachable: true
   become: true
 

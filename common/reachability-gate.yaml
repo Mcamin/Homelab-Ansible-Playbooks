@@ -13,14 +13,15 @@
 # skipped once (and listed in the summary) instead of failing the whole run.
 #
 # 🔧 Notes:
-# - `target_group` (survey / extra var) wins over `gate_default_target`.
+# - `target_group` (survey / extra var) wins over `gate_default_target`;
+#   an empty value counts as not set.
 # - A VM can name its hypervisor with the host var `hypervisor`. When the
 #   hypervisor does not answer on its SSH port, the VM is marked offline
 #   without an SSH attempt (no timeout per task).
 # - Offline hosts get the fact `gate_reason`.
 
 - name: Reachability gate
-  hosts: "{{ target_group | d(gate_default_target | d('all')) }}"
+  hosts: "{{ target_group | d(gate_default_target | d('all'), true) }}"
   gather_facts: false
   ignore_unreachable: true
 

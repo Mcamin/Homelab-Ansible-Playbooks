@@ -20,7 +20,7 @@
 # ansible-playbook -i inventory.yml ./openwrt/upd-opkg.yaml
 
 - name: OpenWrt package report
-  hosts: "{{ target_group | d('openwrt') }}"
+  hosts: "{{ target_group | d('openwrt', true) }}"
   gather_facts: false
   ignore_unreachable: true
   vars:

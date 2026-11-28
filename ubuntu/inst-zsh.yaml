@@ -12,7 +12,7 @@
 # ansible-playbook -i inventory.ini ./ubuntu/inst-zsh.yaml -e "target_group=UbuntuServers"
 
 - name: Install zsh
-  hosts: "{{ target_group | d([]) }}"
+  hosts: "{{ target_group | d('none_selected', true) }}"
   ignore_unreachable: true
   become: true
   gather_facts: true
