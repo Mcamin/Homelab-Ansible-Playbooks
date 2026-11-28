@@ -1,0 +1,148 @@
+---
+# 🧩 Playbook: pve-update.yaml
+# 📘 Description:
+# Update report for Proxmox VE hosts, with optional minor updates.
+#   1. Refreshes the package lists and reports: PVE version, pending packages,
+#      running VMs/containers, and whether a new kernel is pending.
+#   2. Only when `pve_apply=true`: runs `apt dist-upgrade` (the official way to
+#      update PVE) and keeps existing config files.
+#
+# 🔧 Notes:
+# - NEVER reboots. A hypervisor reboot also stops its VMs; do it by hand.
+# - Major upgrades (for example PVE 9 → 10) are refused: when the candidate
+#   pve-manager has a different major version than the installed one, nothing
+#   is applied and the summary says so. Follow the official upgrade guide instead.
+# - Connect as root (PVE has no sudo by default), or set pve_become=true.
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./proxmox/pve-update.yaml                  # report only
+# ansible-playbook -i inventory.yml ./proxmox/pve-update.yaml -e pve_apply=true
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+  vars:
+    gate_default_target: proxmox
+
+- name: Proxmox VE update
+  hosts: "gate_online:&proxmox"
+  gather_facts: false
+  become: "{{ pve_become | d(false) | bool }}"
+  vars:
+    pve_apply: false
+  tasks:
+    - name: Refresh the package lists
+      ansible.builtin.apt:
+        update_cache: true
+        lock_timeout: 600
+      changed_when: false
+
+    - name: Installed PVE version
+      ansible.builtin.command: pveversion
+      register: pve_version
+      changed_when: false
+      check_mode: false
+
+    - name: Candidate pve-manager version
+      ansible.builtin.shell: apt-cache policy pve-manager | awk '/Candidate:/ {print $2}'
+      register: pve_candidate
+      changed_when: false
+      check_mode: false
+
+    - name: Pending packages
+      ansible.builtin.command: apt list --upgradable
+      register: pve_pending_raw
+      changed_when: false
+      check_mode: false
+
+    - name: Running guests
+      ansible.builtin.shell: |
+        qm list 2>/dev/null | awk 'NR>1 && $3=="running" {print "VM " $1 " " $2}'
+        pct list 2>/dev/null | awk 'NR>1 && $2=="running" {print "CT " $1 " " $NF}'
+      register: pve_guests
+      changed_when: false
+      check_mode: false
+
+    - name: Work out what would change
+      ansible.builtin.set_fact:
+        pve_pending: "{{ pve_pending_raw.stdout_lines | select('search', '/') | map('regex_replace', '/.*$', '') | list }}"
+        pve_major_now: "{{ pve_version.stdout | regex_search('pve-manager/(\\d+)', '\\1') | first | d('') }}"
+        pve_major_new: "{{ pve_candidate.stdout | trim | regex_search('^(\\d+)', '\\1') | first | d('') }}"
+
+    - name: Decide whether updates may be applied
+      ansible.builtin.set_fact:
+        pve_major_blocked: "{{ pve_major_new | length > 0 and pve_major_new != pve_major_now }}"
+        pve_kernel_pending: "{{ pve_pending | select('search', '^(proxmox|pve)-kernel') | list | length > 0 }}"
+
+    - name: Apply the updates (dist-upgrade, keep existing config files)
+      ansible.builtin.apt:
+        upgrade: dist
+        lock_timeout: 600
+        dpkg_options: force-confdef,force-confold
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      register: pve_upgrade
+      when:
+        - pve_apply | bool
+        - not pve_major_blocked | bool
+        - pve_pending | length > 0
+
+    - name: Check whether the running kernel is the newest installed one
+      ansible.builtin.shell: |
+        running=$(uname -r)
+        newest=$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)
+        [ -z "$newest" ] || [ "$running" = "$newest" ] && echo current || echo "reboot to load $newest"
+      register: pve_kernel
+      changed_when: false
+      check_mode: false
+
+    - name: Record the result for the summary
+      ansible.builtin.set_fact:
+        pve_result:
+          version: "{{ pve_version.stdout | trim }}"
+          pending: "{{ pve_pending }}"
+          guests: "{{ pve_guests.stdout_lines }}"
+          applied: "{{ pve_upgrade is defined and pve_upgrade is changed }}"
+          major_blocked: "{{ pve_major_blocked | bool }}"
+          candidate: "{{ pve_candidate.stdout | trim }}"
+          kernel_pending: "{{ pve_kernel_pending | bool }}"
+          kernel: "{{ pve_kernel.stdout | trim }}"
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    pve_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['proxmox'] | d([])) | sort }}"
+    pve_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['proxmox'] | d([])) | sort }}"
+    pve_done: "{{ pve_hosts | map('extract', hostvars) | selectattr('pve_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    pve_failed: "{{ pve_hosts | difference(pve_done) }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Proxmox update {{ 'run' if pve_apply | d(false) | bool else 'report' }}"
+        notify_priority: "{{ 4 if (pve_failed | length > 0) else 3 }}"
+        notify_tags: ["computer"]
+        notify_message: |-
+          {% for h in pve_done %}
+          {% set r = hostvars[h].pve_result %}
+          {{ h }}: {{ r.version }}
+          - {{ r.pending | length }} package(s) pending{{ ', new kernel included' if r.kernel_pending else '' }}
+          {% if r.major_blocked %}
+          - ⛔ candidate pve-manager {{ r.candidate }} is a MAJOR upgrade: not applied, follow the upgrade guide
+          {% elif r.applied %}
+          - ✅ updates applied
+          {% elif r.pending | length > 0 %}
+          - report only (run with pve_apply=true to apply)
+          {% endif %}
+          - kernel: {{ r.kernel }}
+          - running guests: {{ r.guests | join(', ') if r.guests | length > 0 else 'none' }}
+          {% endfor %}
+          {% for h in pve_failed %}
+          {{ h }}: ❌ failed, see the run log
+          {% endfor %}
+          {% for h in pve_offline %}
+          {{ h }}: ⏭ skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
