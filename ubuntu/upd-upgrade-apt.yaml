@@ -1,32 +1,74 @@
 ---
 # 🧩 Playbook: upd-upgrade-apt.yaml
 # 📘 Description:
-# Updates and upgrades all packages on Debian/Ubuntu-based systems using the `apt` package manager.
-# The playbook refreshes the package cache and performs a full system upgrade (dist-upgrade),
-# ensuring that all dependencies and kernel updates are applied.
+# Weekly patch run for Debian/Ubuntu hosts: refresh, dist-upgrade (existing
+# config files are kept), autoremove, then ONE summary message.
 #
 # 🔧 Notes:
-# - Designed for Debian and Ubuntu hosts (checks if the package manager is `apt`).
-# - Can be safely applied to all hosts that use apt without modifying non-apt systems.
-# - Requires privilege escalation (sudo/root) to execute package management tasks.
-# - Consider pairing this with the `check_reboot_required.yml` playbook to verify
-#   if a reboot is needed after the upgrade.
+# - Only hosts in the group `patchable` are touched, whatever `target_group` says.
+#   Proxmox hosts and appliances (TrueNAS) have their own playbooks.
+# - Hosts that are switched off are skipped and listed as skipped (reachability gate).
+# - Docker Swarm managers are patched one at a time and the play waits until
+#   the node is `ready reachable` again, so the cluster keeps its quorum.
+# - Never reboots. Hosts that need a reboot are listed in the summary.
+# - Waits up to 10 minutes for the apt lock (unattended-upgrades).
+# - `--check` gives a dry run with the list of pending packages.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.ini ./ubuntu/upd-upgrade-apt.yaml -e "target_group=UbuntuServers"
+# ansible-playbook -i inventory.yml ./ubuntu/upd-upgrade-apt.yaml
+# ansible-playbook -i inventory.yml ./ubuntu/upd-upgrade-apt.yaml -e target_group=worker-1 --check
 
-- name: Update and upgrade apt packages
-  hosts: "{{ target_group | d('all') }}"
-  ignore_unreachable: true
+- name: Reachability gate
+  ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+  vars:
+    gate_default_target: patchable
+
+- name: Patch Swarm managers one at a time
+  hosts: "gate_online:&patchable:&swarm_managers"
+  serial: 1
   become: true
-  become_method: sudo
-  tasks:
-    - name: Update packages with apt
-      when: ansible_pkg_mgr == 'apt'
-      ansible.builtin.apt:
-        update_cache: true
+  gather_facts: false
+  roles:
+    - role: apt_patch
+      apt_patch_swarm_wait: true
 
-    - name: Upgrade packages with apt
-      when: ansible_pkg_mgr == 'apt'
-      ansible.builtin.apt:
-        upgrade: dist
+- name: Patch the other hosts
+  hosts: "gate_online:&patchable:!swarm_managers"
+  become: true
+  gather_facts: false
+  roles:
+    - role: apt_patch
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    patch_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    patch_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    patch_done: "{{ patch_hosts | map('extract', hostvars) | selectattr('apt_patch_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    patch_failed: "{{ patch_hosts | difference(patch_done) }}"
+    patch_reboot: "{{ patch_done | map('extract', hostvars) | selectattr('apt_patch_result.reboot') | map(attribute='inventory_hostname') | list }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Patch run: {{ patch_done | length }} {{ 'checked' if ansible_check_mode else 'patched' }}, {{ patch_offline | length }} skipped, {{ patch_failed | length }} failed"
+        notify_priority: "{{ 4 if patch_failed | length > 0 else 3 }}"
+        notify_tags: "{{ ['x'] if patch_failed | length > 0 else ['white_check_mark'] }}"
+        notify_message: |-
+          {% for h in patch_done %}
+          ✅ {{ h }}: {{ hostvars[h].apt_patch_result.pending | length }} package(s) {{ 'pending' if ansible_check_mode else 'upgraded' }}{{ ' · reboot needed' if hostvars[h].apt_patch_result.reboot else '' }}
+          {% endfor %}
+          {% for h in patch_failed %}
+          ❌ {{ h }}: failed, see the run log
+          {% endfor %}
+          {% for h in patch_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+          {% if patch_reboot | length > 0 %}
+
+          Reboot needed: {{ patch_reboot | join(', ') }} (not rebooted automatically)
+          {% endif %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify

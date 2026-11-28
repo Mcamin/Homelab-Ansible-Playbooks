@@ -1,0 +1,9 @@
+---
+# Seconds to wait for the dpkg/apt lock (unattended-upgrades may hold it).
+apt_patch_lock_timeout: 600
+apt_patch_autoremove: true
+# Swarm managers: wait until the node is back as `ready reachable` after the
+# upgrade (dockerd restarts when docker-ce is upgraded).
+apt_patch_swarm_wait: false
+apt_patch_swarm_retries: 30
+apt_patch_swarm_delay: 10

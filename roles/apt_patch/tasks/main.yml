@@ -1,0 +1,56 @@
+---
+# Upgrade a Debian/Ubuntu host with apt and record the result in the fact
+# `apt_patch_result` for the summary. Never reboots.
+- name: Refresh the package cache
+  ansible.builtin.apt:
+    update_cache: true
+    lock_timeout: "{{ apt_patch_lock_timeout }}"
+  changed_when: false
+
+- name: List upgradable packages
+  ansible.builtin.command: apt list --upgradable
+  register: apt_patch_list
+  changed_when: false
+  check_mode: false
+
+- name: Remember the pending packages
+  ansible.builtin.set_fact:
+    apt_patch_pending: >-
+      {{ apt_patch_list.stdout_lines | select('search', '/') | map('regex_replace', '/.*$', '') | list }}
+
+- name: Upgrade all packages (dist-upgrade, keep existing config files)
+  ansible.builtin.apt:
+    upgrade: dist
+    lock_timeout: "{{ apt_patch_lock_timeout }}"
+    dpkg_options: force-confdef,force-confold
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: apt_patch_pending | length > 0
+
+- name: Remove packages that are no longer needed
+  ansible.builtin.apt:
+    autoremove: true
+    autoclean: true
+    lock_timeout: "{{ apt_patch_lock_timeout }}"
+  when: apt_patch_autoremove | bool
+
+- name: Wait until this Swarm manager is ready and reachable again
+  ansible.builtin.command: "docker node inspect self --format '{% raw %}{{.Status.State}} {{.ManagerStatus.Reachability}}{% endraw %}'"
+  register: apt_patch_node
+  until: apt_patch_node.stdout == 'ready reachable'
+  retries: "{{ apt_patch_swarm_retries }}"
+  delay: "{{ apt_patch_swarm_delay }}"
+  changed_when: false
+  check_mode: false
+  when: apt_patch_swarm_wait | bool
+
+- name: Check whether a reboot is required
+  ansible.builtin.stat:
+    path: /run/reboot-required
+  register: apt_patch_reboot
+
+- name: Record the result for the summary
+  ansible.builtin.set_fact:
+    apt_patch_result:
+      pending: "{{ apt_patch_pending }}"
+      reboot: "{{ apt_patch_reboot.stat.exists }}"
