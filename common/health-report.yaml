@@ -15,6 +15,11 @@
 #   health_check_units, health_check_docker, health_check_apt, health_check_swarm.
 # - Thresholds: health_disk_warn (default 80) and health_disk_crit (default 90).
 # - `health_only_problems: true` leaves healthy hosts out of the message.
+# - `health_quiet_when_ok: true` sends nothing at all when there is no problem
+#   (disk over the warn threshold, failed unit, unhealthy container, Swarm
+#   issue, offline or failed host). Pending reboots and upgradable packages
+#   alone don't count as problems. Used by health-check-daily.yaml.
+# - `health_target` changes the default hosts (default: patchable:proxmox).
 #
 # 🧠 Example usage:
 # ansible-playbook -i inventory.yml ./common/health-report.yaml
@@ -23,7 +28,7 @@
 - name: Reachability gate
   ansible.builtin.import_playbook: reachability-gate.yaml
   vars:
-    gate_default_target: "patchable:proxmox"
+    gate_default_target: "{{ health_target | d('patchable:proxmox') }}"
 
 - name: Collect health data
   hosts: gate_online
@@ -122,6 +127,11 @@
       {{ (health_done | map('extract', hostvars) | map(attribute='health_result.disks') | flatten | selectattr('crit') | list | length > 0)
          or (health_done | map('extract', hostvars) | map(attribute='health_result.units') | flatten | length > 0)
          or (health_swarm_issues | length > 0) or (health_failed | length > 0) }}
+    health_problems: >-
+      {{ (health_done | map('extract', hostvars) | map(attribute='health_result.disks') | flatten | length)
+         + (health_done | map('extract', hostvars) | map(attribute='health_result.units') | flatten | length)
+         + (health_done | map('extract', hostvars) | map(attribute='health_result.unhealthy') | flatten | length)
+         + (health_swarm_issues | length) + (health_failed | length) + (health_offline | length) }}
   tasks:
     - name: Build the summary
       ansible.builtin.set_fact:
@@ -157,3 +167,11 @@
     - name: Notify
       ansible.builtin.include_role:
         name: notify
+      when: not (health_quiet_when_ok | d(false) | bool) or (health_problems | int) > 0
+
+    - name: Nothing to report
+      ansible.builtin.debug:
+        msg: "No problems found, so no message was sent (health_quiet_when_ok)."
+      when:
+        - health_quiet_when_ok | d(false) | bool
+        - (health_problems | int) == 0

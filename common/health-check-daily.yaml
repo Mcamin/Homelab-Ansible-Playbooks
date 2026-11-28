@@ -1,0 +1,25 @@
+---
+# 🧩 Playbook: health-check-daily.yaml
+# 📘 Description:
+# Daily, quiet variant of health-report.yaml: sends a message ONLY when
+# something needs attention (disk over the threshold, failed systemd unit,
+# unhealthy container, Swarm node not Ready/Active, host offline or failed).
+# Pending reboots and upgradable packages are left to the weekly report.
+#
+# 🔧 Notes:
+# - Hosts in the group `lab_vms` (VMs that are normally switched off) are
+#   left out by default, so they don't trigger a message every day. Change
+#   with -e health_target=...
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./common/health-check-daily.yaml
+
+- name: Daily health check (problems only)
+  ansible.builtin.import_playbook: health-report.yaml
+  vars:
+    health_title: Daily health check
+    health_target: "patchable:proxmox:!lab_vms"
+    health_quiet_when_ok: true
+    health_only_problems: true
+    health_check_reboot: false
+    health_check_apt: false
