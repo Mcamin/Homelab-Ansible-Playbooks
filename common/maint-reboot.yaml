@@ -1,25 +1,41 @@
 ---
 # 🧩 Playbook: maint-reboot.yaml
 # 📘 Description:
-# Performs a controlled reboot of one or more target hosts.
-# This playbook uses Ansible’s built-in reboot module to safely restart systems
-# and wait until they come back online within a defined timeout period.
+# Manual, controlled reboot of the hosts you name, one host at a time, waiting
+# until each host is back before the next one starts.
 #
 # 🔧 Notes:
-# - Targets hosts defined by the `target_group` variable (defaults to all if not provided).
-# - Requires privilege escalation (sudo/root access).
-# - The default reboot timeout is set to 3600 seconds (1 hour) — adjust if necessary.
-# - Useful after system updates or maintenance tasks that require a restart.
+# - No default target: you must pass `target_group` (host or group).
+# - One host at a time (`serial: 1`), so a group of Swarm managers never loses
+#   its quorum. On Swarm nodes the play waits until the node is Ready again.
+# - Hosts that are switched off are skipped (reachability gate).
+# - Rebooting the host that runs the automation itself (e.g. the Semaphore
+#   host) ends the run; reboot that host by hand.
+# - Requires privilege escalation.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.ini ./common/maint-reboot.yaml -e "target_group=UbuntuServers"
+# ansible-playbook -i inventory.yml ./common/maint-reboot.yaml -e target_group=worker-1
 
-- name: Reboot machine
-  hosts: "{{ target_group | d([]) }}"
-  ignore_unreachable: true
+- name: Reachability gate
+  ansible.builtin.import_playbook: reachability-gate.yaml
+  vars:
+    gate_default_target: "none_selected"
+
+- name: Reboot hosts one at a time
+  hosts: gate_online
+  serial: 1
   become: true
-
+  gather_facts: false
   tasks:
-    - name: Reboot machine
+    - name: Reboot
       ansible.builtin.reboot:
-        reboot_timeout: 3600
+        reboot_timeout: 1800
+
+    - name: Wait until the Swarm node is active again
+      ansible.builtin.command: "docker info --format '{% raw %}{{.Swarm.LocalNodeState}}{% endraw %}'"
+      register: reboot_node
+      until: reboot_node.stdout == 'active'
+      retries: 30
+      delay: 10
+      changed_when: false
+      when: inventory_hostname in groups['swarm_managers'] | d([]) + groups['swarm_workers'] | d([])
