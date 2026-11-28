@@ -1,0 +1,20 @@
+---
+# Folder on the CONTROLLER that holds one sub-folder per host:
+#   <alloy_config_root>/<inventory_hostname>/alloy/config.alloy          (required)
+#   <alloy_config_root>/<inventory_hostname>/alloy/alloy.service.d/*.conf (optional)
+#   <alloy_config_root>/<inventory_hostname>/alloy/docker.service.d/*.conf (optional)
+#   <alloy_config_root>/<inventory_hostname>/alloy/containerd.service.d/*.conf (optional)
+# Hosts without a config.alloy there are skipped and listed in the summary.
+alloy_config_root: ""
+
+# Package. Empty version = whatever the Grafana repo offers (state: present,
+# so an installed Alloy is not upgraded by this role).
+alloy_version: ""
+alloy_repo_url: https://apt.grafana.com
+alloy_repo_key: https://apt.grafana.com/gpg.key
+
+# Groups the alloy user needs for journald and Docker access.
+alloy_groups: [systemd-journal, adm, docker]
+
+# Service drop-in folders that are synced when present for the host.
+alloy_dropin_services: [alloy, docker, containerd]

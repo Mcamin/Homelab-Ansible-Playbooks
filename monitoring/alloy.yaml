@@ -1,0 +1,68 @@
+---
+# 🧩 Playbook: alloy.yaml
+# 📘 Description:
+# Installs Grafana Alloy and syncs each host's config.alloy plus its systemd
+# drop-ins (alloy / docker / containerd .service.d) from a folder on the
+# controller (role `alloy`, see roles/alloy/defaults/main.yml).
+#
+# 🔧 Notes:
+# - Set `alloy_config_root` to the controller folder with one sub-folder per
+#   host: <root>/<inventory_hostname>/alloy/config.alloy. Hosts without one are
+#   skipped and listed.
+# - `--check --diff` shows the drift between the folder and the hosts.
+# - Alloy restarts only when its config, groups or own drop-ins changed.
+#   docker/containerd drop-ins are installed with a daemon-reload only: they
+#   take effect at the next restart of those services (reported in the summary).
+# - config.alloy is syntax-checked with `alloy fmt` before it replaces the old one.
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./monitoring/alloy.yaml -e alloy_config_root=/srv/host-configs --check --diff
+# ansible-playbook -i inventory.yml ./monitoring/alloy.yaml -e alloy_config_root=/srv/host-configs
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+  vars:
+    gate_default_target: "patchable:proxmox"
+
+- name: Alloy
+  hosts: gate_online
+  become: true
+  gather_facts: false
+  roles:
+    - role: alloy
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    al_hosts: "{{ groups['gate_online'] | d([]) | sort }}"
+    al_offline: "{{ groups['gate_offline'] | d([]) | sort }}"
+    al_done: "{{ al_hosts | map('extract', hostvars) | selectattr('alloy_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    al_failed: "{{ al_hosts | difference(al_done) }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Alloy {{ 'drift check' if ansible_check_mode else 'sync' }}: {{ al_done | map('extract', hostvars) | selectattr('alloy_result.changes') | list | length }} host(s) {{ 'differ' if ansible_check_mode else 'changed' }}"
+        notify_priority: "{{ 4 if al_failed | length > 0 else 3 }}"
+        notify_tags: ["bar_chart"]
+        notify_message: |-
+          {% for h in al_done %}
+          {% set r = hostvars[h].alloy_result %}
+          {% if r.state != 'synced' %}
+          · {{ h }}: skipped ({{ r.state }})
+          {% elif r.changes | length > 0 %}
+          {{ '⚠️' if ansible_check_mode else '🔧' }} {{ h }}: {{ r.changes | join(', ') }}{{ ' · docker/containerd restart needed to apply' if r.docker_restart_needed | d(false) else '' }}
+          {% else %}
+          ✅ {{ h }}: in sync
+          {% endif %}
+          {% endfor %}
+          {% for h in al_failed %}
+          ❌ {{ h }}: failed, see the run log
+          {% endfor %}
+          {% for h in al_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify

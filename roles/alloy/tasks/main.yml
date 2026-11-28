@@ -1,0 +1,149 @@
+---
+# Install Grafana Alloy and sync its config + systemd drop-ins from the
+# controller. Records `alloy_result` for the summary.
+- name: Where the config for this host lives
+  ansible.builtin.set_fact:
+    alloy_src: "{{ alloy_config_root | regex_replace('/+$', '') }}/{{ inventory_hostname }}/alloy"
+
+- name: Look for the host's config.alloy on the controller
+  ansible.builtin.stat:
+    path: "{{ alloy_src }}/config.alloy"
+  delegate_to: localhost
+  become: false
+  register: alloy_src_cfg
+
+- name: Skip this host (no config in the config root)
+  ansible.builtin.set_fact:
+    alloy_result: {state: "no config in {{ alloy_src }}", changes: []}
+  when: not alloy_src_cfg.stat.exists or alloy_config_root | length == 0
+
+- name: Install and configure Alloy
+  when: alloy_src_cfg.stat.exists and alloy_config_root | length > 0
+  block:
+    - name: Is Alloy already installed?
+      ansible.builtin.command: dpkg-query -W -f='${Status}' alloy
+      register: alloy_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # An installed Alloy is left exactly as it is (repo, pins, version). The
+    # role only installs it on hosts that don't have it yet.
+    - name: Install Alloy from the Grafana repository
+      when: "'install ok installed' not in alloy_installed.stdout"
+      block:
+        - name: python3-debian (needed for deb822_repository)
+          ansible.builtin.apt:
+            name: python3-debian
+            state: present
+            lock_timeout: 600
+
+        - name: Grafana apt repository
+          ansible.builtin.deb822_repository:
+            name: grafana
+            types: [deb]
+            uris: "{{ alloy_repo_url }}"
+            suites: [stable]
+            components: [main]
+            signed_by: "{{ alloy_repo_key }}"
+          register: alloy_repo
+          when: not ansible_check_mode
+
+        - name: Install Alloy
+          ansible.builtin.apt:
+            name: "{{ 'alloy=' ~ alloy_version if alloy_version | length > 0 else 'alloy' }}"
+            state: present
+            update_cache: true
+            lock_timeout: 600
+          register: alloy_pkg
+
+    - name: Stop here in a dry run when Alloy isn't installed yet
+      ansible.builtin.set_fact:
+        alloy_result: {state: synced, changes: ['not installed (would install repo + package)'], docker_restart_needed: false}
+      when:
+        - ansible_check_mode
+        - "'install ok installed' not in alloy_installed.stdout"
+
+    - name: Sync config and drop-ins
+      when: not (ansible_check_mode and 'install ok installed' not in alloy_installed.stdout)
+      block:
+        - name: Groups that exist on this host
+          ansible.builtin.getent:
+            database: group
+          register: alloy_getent
+
+        - name: Give the alloy user journald and Docker access
+          ansible.builtin.user:
+            name: alloy
+            groups: "{{ alloy_groups | select('in', ansible_facts.getent_group | d({})) | list }}"
+            append: true
+          register: alloy_user
+          notify: Restart alloy
+
+        - name: Deploy config.alloy (syntax-checked with `alloy fmt`)
+          ansible.builtin.copy:
+            src: "{{ alloy_src }}/config.alloy"
+            dest: /etc/alloy/config.alloy
+            owner: root
+            group: root
+            mode: "0644"
+            validate: /usr/bin/alloy fmt %s
+          register: alloy_cfg
+          notify: Restart alloy
+
+        - name: Find drop-ins for this host
+          ansible.builtin.find:
+            paths: "{{ alloy_dropin_services | map('regex_replace', '^(.*)$', alloy_src ~ '/\\1.service.d') | list }}"
+            patterns: "*.conf"
+          delegate_to: localhost
+          become: false
+          register: alloy_dropins_src
+
+        - name: Make sure the drop-in folders exist
+          ansible.builtin.file:
+            path: "/etc/systemd/system/{{ item }}"
+            state: directory
+            mode: "0755"
+          loop: "{{ alloy_dropins_src.files | map(attribute='path') | map('dirname') | map('basename') | unique | list }}"
+
+        - name: Deploy the drop-ins
+          ansible.builtin.copy:
+            src: "{{ item.path }}"
+            dest: "/etc/systemd/system/{{ item.path | dirname | basename }}/{{ item.path | basename }}"
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ alloy_dropins_src.files }}"
+          loop_control:
+            label: "{{ item.path | dirname | basename }}/{{ item.path | basename }}"
+          register: alloy_dropins
+          notify: Reload systemd
+
+        - name: Restart Alloy when its own drop-in changed
+          ansible.builtin.debug:
+            msg: "alloy.service.d changed"
+          changed_when: true
+          notify: Restart alloy
+          when: alloy_dropins.results | selectattr('changed') | map(attribute='item.path') | select('search', '/alloy\\.service\\.d/') | list | length > 0
+
+        - name: Make sure Alloy runs and starts at boot
+          ansible.builtin.systemd:
+            name: alloy
+            state: started
+            enabled: true
+
+        - name: Record the result for the summary
+          ansible.builtin.set_fact:
+            alloy_result:
+              state: synced
+              changes: >-
+                {{ ([]
+                    + (['repo'] if (alloy_repo is defined and alloy_repo is changed) else [])
+                    + (['package'] if (alloy_pkg is defined and alloy_pkg is changed) else [])
+                    + (['groups'] if alloy_user is changed else [])
+                    + (['config.alloy'] if alloy_cfg is changed else [])
+                    + (alloy_dropins.results | selectattr('changed') | map(attribute='item.path')
+                       | map('regex_replace', '^.*/([^/]+\\.service\\.d)/(.*)$', '\\1/\\2') | list)) }}
+              docker_restart_needed: >-
+                {{ alloy_dropins.results | selectattr('changed') | map(attribute='item.path')
+                   | select('search', '/(docker|containerd)\\.service\\.d/') | list | length > 0 }}
