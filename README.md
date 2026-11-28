@@ -28,9 +28,14 @@ ansible.cfg                     roles path, forks, timeouts
 inventories/example/            example inventory + variables (copy, don't edit in place)
 roles/notify/                   publish one message to ntfy
 roles/apt_patch/                apt dist-upgrade with lock wait + result fact
+roles/baseline/                 common host settings (time zone, journald, Docker logs, ...)
+roles/alloy/                    install Grafana Alloy, sync per-host config + drop-ins
 common/
   reachability-gate.yaml        imported first by the other playbooks
   health-report.yaml            weekly read-only health check
+  health-check-daily.yaml       daily check that only messages when something is wrong
+  baseline.yaml                 drift check against the baseline (apply with baseline_apply=true)
+  rolling-reboot.yaml           reboot hosts that need it, one at a time, Swarm drain first
   maint-diskspace.yaml          disk check only (wrapper around health-report)
   maint-reboot-required.yaml    pending-reboot report (wrapper around health-report)
   maint-reboot.yaml             manual reboot, one host at a time
@@ -46,6 +51,8 @@ proxmox/
 docker/
   maint-docker-clean.yaml       prune unused images older than 7 days
   inst-docker-ubuntu.yaml       install Docker Engine from Docker's repo
+monitoring/
+  alloy.yaml                    Grafana Alloy install + config sync (--check --diff = drift)
 openwrt/
   upd-opkg.yaml                 package report (opkg or apk), optional allow-list upgrade
 archive/                        retired playbooks, kept for reference
@@ -98,6 +105,16 @@ ansible-playbook -i inventory.yml common/health-report.yaml
 # Proxmox: report, then apply minor updates
 ansible-playbook -i inventory.yml proxmox/pve-update.yaml
 ansible-playbook -i inventory.yml proxmox/pve-update.yaml -e pve_apply=true
+
+# baseline: drift report, then apply
+ansible-playbook -i inventory.yml common/baseline.yaml -e baseline_timezone=Europe/Berlin
+ansible-playbook -i inventory.yml common/baseline.yaml -e baseline_timezone=Europe/Berlin -e baseline_apply=true
+
+# reboot the hosts that need it, one at a time (keep the automation host out)
+ansible-playbook -i inventory.yml common/rolling-reboot.yaml -e '{"reboot_exclude": ["manager-2"]}'
+
+# Alloy: compare, then sync from a folder with <host>/alloy/config.alloy
+ansible-playbook -i inventory.yml monitoring/alloy.yaml -e alloy_config_root=/srv/host-configs --check --diff
 
 # limit any playbook to a host or group
 ansible-playbook -i inventory.yml common/health-report.yaml -e target_group=worker-1
