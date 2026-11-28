@@ -1,43 +1,84 @@
 ---
 # 🧩 Playbook: maint-docker-clean.yaml
 # 📘 Description:
-# Cleans up unused Docker images to free disk space while preserving active containers and volumes.
-# This playbook safely prunes **non-dangling** images — those not currently in use but still taking
-# up storage — without affecting running containers or attached data volumes.
+# Removes unused Docker images that are older than a retention period and
+# sends ONE summary with the space that was freed per host.
 #
 # 🔧 Notes:
-# - Uses the `community.docker.docker_prune` module to handle cleanup.
-# - Only prunes images with `dangling=false`, meaning it removes **unused images**
-#   but keeps intermediate layers and active image references.
-# - Does **not** remove containers, networks, or volumes.
-# - Suitable for periodic Docker maintenance or cron-based cleanup jobs.
-# - Requires the `community.docker` collection (`ansible-galaxy collection install community.docker`).
-#
-# ⚙️ Requirements:
-# - Docker must be installed and running on the target system.
-# - The Ansible control node must have the `community.docker` collection installed.
+# - "Unused" means no container (running or stopped) uses the image. With
+#   `dangling: false` this includes tagged images, not only dangling layers.
+# - Images younger than `docker_clean_keep` (default 168h = 7 days) are kept,
+#   so a service can still be rolled back to the image it ran before an update.
+# - Containers, networks and volumes are never touched. Build cache older than
+#   the retention is removed when `docker_clean_builder_cache` is true.
+# - One host at a time, with a 10-minute Docker API timeout (large prunes take
+#   longer than the default 60 s).
+# - Hosts that are switched off are skipped and listed as skipped.
+# - Requires the `community.docker` collection.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.ini ./docker/maint-docker-clean.yaml -e "target_group=DockerServers"
-#
-# 🧩 To perform a full cleanup (including containers, networks, and volumes):
-# Change the module parameters to:
-# containers: true
-# networks: true
-# volumes: true
-# builder_cache: true
+# ansible-playbook -i inventory.yml ./docker/maint-docker-clean.yaml
+# ansible-playbook -i inventory.yml ./docker/maint-docker-clean.yaml -e docker_clean_keep=72h
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+  vars:
+    gate_default_target: docker_hosts
 
 - name: Clean Docker
-  hosts: "{{ target_group | d('all') }}"
-  ignore_unreachable: true
-
+  hosts: "gate_online:&docker_hosts"
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    docker_clean_keep: 168h
+    docker_clean_builder_cache: true
+    docker_clean_timeout: 600
   tasks:
-    - name: Prune non-dangling Docker images
+    - name: Prune unused images older than {{ docker_clean_keep }}
       community.docker.docker_prune:
-        containers: false
         images: true
         images_filters:
           dangling: false
+          until: "{{ docker_clean_keep }}"
+        builder_cache: "{{ docker_clean_builder_cache | bool }}"
+        containers: false
         networks: false
         volumes: false
-        builder_cache: false
+        timeout: "{{ docker_clean_timeout }}"
+      register: docker_clean
+
+    - name: Record the result for the summary
+      ansible.builtin.set_fact:
+        docker_clean_result:
+          images: "{{ docker_clean.images | d([]) | length }}"
+          freed_mb: "{{ (((docker_clean.images_space_reclaimed | d(0)) + (docker_clean.builder_cache_space_reclaimed | d(0))) / 1048576) | round(0) | int }}"
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    clean_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['docker_hosts'] | d([])) | sort }}"
+    clean_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['docker_hosts'] | d([])) | sort }}"
+    clean_done: "{{ clean_hosts | map('extract', hostvars) | selectattr('docker_clean_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    clean_failed: "{{ clean_hosts | difference(clean_done) }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Docker cleanup: {{ clean_done | map('extract', hostvars) | map(attribute='docker_clean_result.freed_mb') | map('int') | sum }} MB freed"
+        notify_priority: "{{ 4 if clean_failed | length > 0 else 2 }}"
+        notify_tags: ["whale"]
+        notify_message: |-
+          {% for h in clean_done %}
+          ✅ {{ h }}: {{ hostvars[h].docker_clean_result.images }} image(s), {{ hostvars[h].docker_clean_result.freed_mb }} MB
+          {% endfor %}
+          {% for h in clean_failed %}
+          ❌ {{ h }}: failed, see the run log
+          {% endfor %}
+          {% for h in clean_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
