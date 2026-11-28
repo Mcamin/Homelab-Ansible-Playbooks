@@ -1,0 +1,159 @@
+---
+# 🧩 Playbook: health-report.yaml
+# 📘 Description:
+# Read-only weekly health check. Collects per host and sends ONE summary:
+#   - disk usage of every real file system (warn / crit thresholds)
+#   - pending reboot (/run/reboot-required)
+#   - failed systemd units
+#   - unhealthy Docker containers
+#   - upgradable apt packages (from the existing cache, no refresh)
+#   - Docker Swarm nodes that are not Ready/Active (asked once, on a manager)
+#
+# 🔧 Notes:
+# - Changes nothing on the hosts. Hosts that are switched off are listed as skipped.
+# - Each check can be turned off: health_check_disk, health_check_reboot,
+#   health_check_units, health_check_docker, health_check_apt, health_check_swarm.
+# - Thresholds: health_disk_warn (default 80) and health_disk_crit (default 90).
+# - `health_only_problems: true` leaves healthy hosts out of the message.
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./common/health-report.yaml
+# ansible-playbook -i inventory.yml ./common/health-report.yaml -e health_check_apt=false
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: reachability-gate.yaml
+  vars:
+    gate_default_target: "patchable:proxmox"
+
+- name: Collect health data
+  hosts: gate_online
+  become: true
+  gather_facts: true
+  gather_subset:
+    - "!all"
+    - "!min"
+    - mounts
+  vars:
+    health_disk_warn: 80
+    health_disk_crit: 90
+    health_fstypes: [ext2, ext3, ext4, xfs, btrfs, zfs, f2fs]
+  tasks:
+    - name: Disk usage of real file systems
+      ansible.builtin.set_fact:
+        health_disks: >-
+          {%- set out = [] -%}
+          {%- for m in ansible_mounts | d([]) if m.fstype in health_fstypes and (m.size_total | d(0)) > 0 -%}
+          {%- set pct = ((1 - (m.size_available / m.size_total)) * 100) | round(0) | int -%}
+          {%- if pct >= health_disk_warn | int -%}
+          {%- set _ = out.append({'mount': m.mount, 'pct': pct, 'crit': pct >= health_disk_crit | int}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out | unique(attribute='mount') }}
+      when: health_check_disk | d(true) | bool
+
+    - name: Pending reboot
+      ansible.builtin.stat:
+        path: /run/reboot-required
+      register: health_reboot
+      when: health_check_reboot | d(true) | bool
+
+    - name: Failed systemd units
+      ansible.builtin.command: systemctl list-units --state=failed --no-legend --plain
+      register: health_units
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: health_check_units | d(true) | bool
+
+    - name: Unhealthy Docker containers
+      ansible.builtin.shell: |
+        command -v docker >/dev/null 2>&1 || exit 0
+        docker ps --filter health=unhealthy --format '{% raw %}{{.Names}}{% endraw %}'
+      register: health_docker
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: health_check_docker | d(true) | bool
+
+    - name: Upgradable apt packages (existing cache)
+      ansible.builtin.shell: |
+        command -v apt >/dev/null 2>&1 || exit 0
+        apt list --upgradable 2>/dev/null | grep -c / || true
+      register: health_apt
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when:
+        - health_check_apt | d(true) | bool
+        - inventory_hostname not in groups['appliances'] | d([])
+
+    - name: Swarm nodes that are not Ready/Active
+      ansible.builtin.shell: |
+        docker node ls --format '{% raw %}{{.Hostname}} {{.Status}} {{.Availability}}{% endraw %}' | awk '$2!="Ready" || $3!="Active"'
+      register: health_swarm
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when:
+        - health_check_swarm | d(true) | bool
+        - inventory_hostname == (groups['gate_online'] | intersect(groups['swarm_managers'] | d([])) | first | d(''))
+
+    - name: Record the result for the summary
+      ansible.builtin.set_fact:
+        health_result:
+          disks: "{{ health_disks | d([]) }}"
+          reboot: "{{ health_reboot.stat.exists | d(false) }}"
+          units: "{{ (health_units.stdout_lines | d([])) | map('split') | map('first') | list }}"
+          unhealthy: "{{ health_docker.stdout_lines | d([]) }}"
+          apt: "{{ (health_apt.stdout | d('0') | trim) or '0' }}"
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    health_hosts: "{{ groups['gate_online'] | d([]) | sort }}"
+    health_offline: "{{ groups['gate_offline'] | d([]) | sort }}"
+    health_done: "{{ health_hosts | map('extract', hostvars) | selectattr('health_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    health_failed: "{{ health_hosts | difference(health_done) }}"
+    health_swarm_issues: >-
+      {{ (groups['swarm_managers'] | d([]) | map('extract', hostvars) | selectattr('health_swarm', 'defined')
+          | map(attribute='health_swarm') | selectattr('stdout_lines', 'defined') | map(attribute='stdout_lines') | flatten | unique) }}
+    health_crit: >-
+      {{ (health_done | map('extract', hostvars) | map(attribute='health_result.disks') | flatten | selectattr('crit') | list | length > 0)
+         or (health_done | map('extract', hostvars) | map(attribute='health_result.units') | flatten | length > 0)
+         or (health_swarm_issues | length > 0) or (health_failed | length > 0) }}
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "{{ health_title | d('Health report') }}: {{ health_done | length }} checked, {{ health_offline | length }} offline"
+        notify_priority: "{{ 4 if health_crit | bool else 3 }}"
+        notify_tags: "{{ ['warning'] if health_crit | bool else ['stethoscope'] }}"
+        notify_message: |-
+          {% for h in health_done %}
+          {% set r = hostvars[h].health_result %}
+          {% set issues = [] %}
+          {% for d in r.disks %}{% set _ = issues.append(('🔴 ' if d.crit else '🟠 ') ~ d.mount ~ ' ' ~ d.pct ~ '%') %}{% endfor %}
+          {% if r.reboot %}{% set _ = issues.append('🔁 reboot pending') %}{% endif %}
+          {% if r.units | length > 0 %}{% set _ = issues.append('❌ failed units: ' ~ r.units | join(', ')) %}{% endif %}
+          {% if r.unhealthy | length > 0 %}{% set _ = issues.append('🐳 unhealthy: ' ~ r.unhealthy | join(', ')) %}{% endif %}
+          {% if (r.apt | int) > 0 %}{% set _ = issues.append('📦 ' ~ r.apt ~ ' upgradable') %}{% endif %}
+          {% if issues | length > 0 %}
+          {{ h }}: {{ issues | join(' · ') }}
+          {% elif not (health_only_problems | d(false) | bool) %}
+          {{ h }}: ✅ ok
+          {% endif %}
+          {% endfor %}
+          {% for h in health_failed %}
+          {{ h }}: ❌ check failed, see the run log
+          {% endfor %}
+          {% for h in health_offline %}
+          {{ h }}: ⏭ skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+          {% if health_swarm_issues | length > 0 %}
+
+          Swarm: {{ health_swarm_issues | join('; ') }}
+          {% endif %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
