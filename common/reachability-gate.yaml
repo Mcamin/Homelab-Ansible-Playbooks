@@ -1,0 +1,54 @@
+---
+# 🧩 Playbook: reachability-gate.yaml
+# 📘 Description:
+# Splits the target hosts into the groups `gate_online` and `gate_offline`
+# before any real work starts. Import it as the first play:
+#
+#   - name: Reachability gate
+#     ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+#     vars:
+#       gate_default_target: patchable
+#
+# Later plays target `gate_online:&<group>`, so a host that is switched off is
+# skipped once (and listed in the summary) instead of failing the whole run.
+#
+# 🔧 Notes:
+# - `target_group` (survey / extra var) wins over `gate_default_target`.
+# - A VM can name its hypervisor with the host var `hypervisor`. When the
+#   hypervisor does not answer on its SSH port, the VM is marked offline
+#   without an SSH attempt (no timeout per task).
+# - Offline hosts get the fact `gate_reason`.
+
+- name: Reachability gate
+  hosts: "{{ target_group | d(gate_default_target | d('all')) }}"
+  gather_facts: false
+  ignore_unreachable: true
+
+  tasks:
+    - name: Check that the hypervisor of this VM is up
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[hypervisor].ansible_host | d(hypervisor) }}"
+        port: "{{ hostvars[hypervisor].ansible_port | d(22) }}"
+        timeout: "{{ gate_timeout | d(5) }}"
+      delegate_to: localhost
+      register: gate_hypervisor
+      ignore_errors: true
+      check_mode: false
+      when: hypervisor is defined
+
+    - name: Ping the host
+      ansible.builtin.ping:
+      register: gate_ping
+      check_mode: false
+      when: gate_hypervisor is not failed
+
+    - name: Classify the host
+      ansible.builtin.set_fact:
+        gate_state: "{{ 'offline' if (gate_hypervisor is failed or gate_ping is unreachable) else 'online' }}"
+        gate_reason: >-
+          {{ ('hypervisor ' ~ hypervisor ~ ' is down') if gate_hypervisor is failed
+             else ('not reachable' if gate_ping is unreachable else '') }}
+
+    - name: Put the host into gate_online or gate_offline
+      ansible.builtin.group_by:
+        key: "gate_{{ gate_state }}"
