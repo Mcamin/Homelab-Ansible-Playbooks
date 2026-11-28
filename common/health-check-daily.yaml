@@ -4,7 +4,8 @@
 # Daily, quiet variant of health-report.yaml: sends a message ONLY when
 # something needs attention (disk over the threshold, failed systemd unit,
 # unhealthy container, Swarm node not Ready/Active, host offline or failed).
-# Pending reboots and upgradable packages are left to the weekly report.
+# Pending reboots, upgradable packages and disks between 80 and 90 % are left
+# to the weekly report; the daily check only reports disks from 90 % up.
 #
 # 🔧 Notes:
 # - Hosts in the group `lab_vms` (VMs that are normally switched off) are
@@ -20,6 +21,7 @@
     health_title: Daily health check
     health_target: "patchable:proxmox:!lab_vms"
     health_quiet_when_ok: true
+    health_disk_warn: 90
     health_only_problems: true
     health_check_reboot: false
     health_check_apt: false

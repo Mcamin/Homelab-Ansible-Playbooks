@@ -39,8 +39,6 @@
     - "!min"
     - mounts
   vars:
-    health_disk_warn: 80
-    health_disk_crit: 90
     health_fstypes: [ext2, ext3, ext4, xfs, btrfs, zfs, f2fs]
   tasks:
     - name: Disk usage of real file systems
@@ -49,8 +47,8 @@
           {%- set out = [] -%}
           {%- for m in ansible_mounts | d([]) if m.fstype in health_fstypes and (m.size_total | d(0)) > 0 -%}
           {%- set pct = ((1 - (m.size_available / m.size_total)) * 100) | round(0) | int -%}
-          {%- if pct >= health_disk_warn | int -%}
-          {%- set _ = out.append({'mount': m.mount, 'pct': pct, 'crit': pct >= health_disk_crit | int}) -%}
+          {%- if pct >= health_disk_warn | d(80) | int -%}
+          {%- set _ = out.append({'mount': m.mount, 'pct': pct, 'crit': pct >= health_disk_crit | d(90) | int}) -%}
           {%- endif -%}
           {%- endfor -%}
           {{ out | unique(attribute='mount') }}
