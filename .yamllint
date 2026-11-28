@@ -1,0 +1,10 @@
+---
+extends: default
+ignore: |
+  archive/
+rules:
+  line-length: disable
+  truthy:
+    allowed-values: ["true", "false", "yes", "no"]
+  comments-indentation: disable
+  document-start: disable

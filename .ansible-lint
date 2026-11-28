@@ -1,0 +1,7 @@
+---
+profile: moderate
+exclude_paths:
+  - archive/
+  - .idea/
+skip_list:
+  - yaml[line-length]

@@ -1,216 +1,122 @@
-# 🧩 Ansible Playbooks Collection
+# 🧩 Homelab Ansible Playbooks
 
-This repository contains a curated set of **Ansible playbooks** organized by system type and purpose.  
-Each category targets specific infrastructure components used in a homelab or production environment — such as Ubuntu 
-servers, Proxmox hosts, Docker services, and Checkmk monitoring.
+Playbooks for keeping a small homelab up to date and healthy: Ubuntu hosts in a
+Docker Swarm, a Proxmox VE hypervisor and an OpenWrt router. They are written
+for [Semaphore](https://semaphoreui.com/) but run fine with plain
+`ansible-playbook`.
+
+Design rules:
+
+- **One summary per run.** Every maintenance playbook sends exactly one message
+  to an [ntfy](https://ntfy.sh/) topic. A relay (for example an n8n workflow
+  that subscribes to the topic) forwards it to Telegram or wherever you like.
+- **Switched-off hosts don't fail the run.** A reachability gate runs first;
+  hosts that don't answer are skipped and listed as "skipped" in the summary.
+  A VM whose hypervisor is down is skipped without an SSH attempt.
+- **Report first, change second.** Nothing reboots automatically. Proxmox
+  updates are a report unless you ask for them. OpenWrt is report-only unless
+  you name the packages.
+- **Swarm-safe.** Swarm managers are patched one at a time and the play waits
+  until the node is back before moving on.
 
 ---
 
-## 📁 Repository Structure
+## 📁 Layout
 
 ```
-Ansible Playbooks/
-├── .gitignore
-├── README.md
-│
-├── common/
-│   ├── config-add-sshkey.yaml
-│   ├── maint-diskspace.yaml
-│   ├── maint-reboot-required.yaml
-│   └── maint-reboot.yaml
-│
-├── docker/
-│   ├── docker-certs-enable.yaml
-│   ├── docker-certs.yaml
-│   ├── inst-docker-ubuntu.yaml
-│   └── maint-docker-clean.yaml
-│
-├── notifications/
-│   ├── notify-discord.yaml
-│   └── notify-telegram.yaml
-│
-├── openwrt/
-│   └── upd-opkg.yaml
-│
-├── proxmox/
-│   └── inst-vm-core.yaml
-│
-└── ubuntu/
-    ├── inst-zsh.yaml
-    └── upd-upgrade-apt.yaml
-    
-````
-## ✅ Structure Summary
-| Folder                               | Description                                                                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| **`common/`**                        | General-purpose system maintenance playbooks — add SSH keys, check disk space, and handle system reboots.                       |
-| **`docker/`**                        | Docker-related playbooks — install Docker, configure TLS certificates, enable secure daemon access, and clean up unused images. |
-| **`notifications/`**                 | Notification integrations — send alerts via Discord or Telegram for system events or playbook results.                          |
-| **`openwrt/`**                       | Playbooks for managing and updating OpenWrt routers (e.g., package updates).                                                    |
-| **`proxmox/`**                       | Tasks related to Proxmox virtual machines — install essential VM agents and monitoring tools.                                   |
-| **`ubuntu/`**                        | Ubuntu host setup and maintenance — install core packages like Zsh and perform system updates/upgrades.                         |
-| **Root (`README.md`, `.gitignore`)** | Project documentation and Git configuration files.                                                                              |
+ansible.cfg                     roles path, forks, timeouts
+inventories/example/            example inventory + variables (copy, don't edit in place)
+roles/notify/                   publish one message to ntfy
+roles/apt_patch/                apt dist-upgrade with lock wait + result fact
+common/
+  reachability-gate.yaml        imported first by the other playbooks
+  health-report.yaml            weekly read-only health check
+  maint-diskspace.yaml          disk check only (wrapper around health-report)
+  maint-reboot-required.yaml    pending-reboot report (wrapper around health-report)
+  maint-reboot.yaml             manual reboot, one host at a time
+  run-script.yaml               run an existing remote script, report the result
+  config-add-sshkey.yaml        create a user and install an SSH key
+  setup-ansible-sudoers.sh      one-time: passwordless sudo for the automation user
+ubuntu/
+  upd-upgrade-apt.yaml          weekly patch run (apt dist-upgrade, Swarm-safe)
+  inst-zsh.yaml
+proxmox/
+  pve-update.yaml               Proxmox VE update report, optional minor updates
+  inst-vm-core.yaml             qemu-guest-agent + nfs-common for VMs
+docker/
+  maint-docker-clean.yaml       prune unused images older than 7 days
+  inst-docker-ubuntu.yaml       install Docker Engine from Docker's repo
+openwrt/
+  upd-opkg.yaml                 package report (opkg or apk), optional allow-list upgrade
+archive/                        retired playbooks, kept for reference
+```
 
----
+## 🗂️ Inventory groups
+
+The playbooks rely on these groups (see `inventories/example/hosts.yml`):
+
+| Group | Used for |
+|---|---|
+| `patchable` | Debian/Ubuntu hosts that get apt updates |
+| `swarm_managers` | Swarm managers: patched one at a time, Swarm health checks |
+| `swarm_workers` | Swarm workers |
+| `docker_hosts` | Docker image cleanup |
+| `proxmox` | Proxmox VE hosts (own playbook, never the generic apt run) |
+| `appliances` | appliance OSes such as TrueNAS: never apt |
+| `openwrt` | OpenWrt routers |
+
+Host var `hypervisor: <inventory name>` on a VM lets the gate skip it quickly
+when its hypervisor is down.
+
+Keep your real inventory out of this repository (for example inline in Semaphore).
+
+## 🔔 Notifications
+
+Set the ntfy server as an extra var or environment variable:
+
+| Variable | Environment | Default |
+|---|---|---|
+| `notify_ntfy_server` | `NTFY_SERVER` | *(empty: summary only in the log)* |
+| `notify_ntfy_topic` | `NTFY_TOPIC` | `ansible` |
+| `notify_ntfy_token` | `NTFY_TOKEN` | *(none)* |
+
+The message is published as JSON (title, message, priority, tags). Dry runs
+(`--check`) still send their summary, prefixed with `[dry run]`.
 
 ## ⚙️ Usage
 
-### 1️⃣ Run a playbook manually
-You can run any playbook using the standard Ansible command:
+```bash
+ansible-galaxy collection install -r collections/requirements.yml
+
+# weekly patch run, dry run first
+ansible-playbook -i inventory.yml ubuntu/upd-upgrade-apt.yaml --check
+ansible-playbook -i inventory.yml ubuntu/upd-upgrade-apt.yaml
+
+# health report
+ansible-playbook -i inventory.yml common/health-report.yaml
+
+# Proxmox: report, then apply minor updates
+ansible-playbook -i inventory.yml proxmox/pve-update.yaml
+ansible-playbook -i inventory.yml proxmox/pve-update.yaml -e pve_apply=true
+
+# limit any playbook to a host or group
+ansible-playbook -i inventory.yml common/health-report.yaml -e target_group=worker-1
+```
+
+`target_group` limits the hosts of every playbook. Patch and cleanup playbooks
+still intersect it with their own group (`patchable`, `docker_hosts`, ...), so a
+broad `target_group=all` never runs apt on a Proxmox host or an appliance.
+
+## 🧪 Development
 
 ```bash
-ansible-playbook -i inventory.ini "Ansible Playbooks/ubuntu/upd-apt.yaml"
-````
-
-You can limit execution to a specific group or host:
-
-```bash
-ansible-playbook -i inventory.ini "Ansible Playbooks/ubuntu/maint-reboot.yaml -l vms"
+pip install pre-commit && pre-commit install   # yamllint, ansible-lint, gitleaks
+ansible-playbook -i inventory.yml <playbook> --syntax-check
 ```
 
----
-
-## 🧠 Variables
-
-Some playbooks use dynamic targeting through a variable called `target_group`:
-
-```yaml
-hosts: "{{ target_group | d('all') }}"
-```
-
-If not specified, the playbook defaults to all hosts in your inventory.
-
-To run only on a specific group:
-
-```bash
-ansible-playbook "Ansible Playbooks/ubuntu/upd-apt.yaml" -e "target_group=UbuntuServers"
-```
-
----
-
-## 💬 Telegram Notifications
-
-Certain playbooks (such as `maint-diskspace.yaml` and `maint-reboot-required.yaml`) are configured to send **Telegram alerts** for important events, like:
-
-* Disk space exceeding a defined threshold
-* Systems requiring a reboot after updates
-
-These use the Telegram Bot API via Ansible’s `uri` module.
-
-### 🔐 Setup Instructions
-
-#### 1. Create a Telegram Bot
-
-1. Open Telegram and start a chat with **[@BotFather](https://t.me/BotFather)**
-2. Send the following commands:
-
-   ```
-   /start
-   /newbot
-   ```
-3. Follow the prompts to name your bot and get your **bot token**, which looks like:
-
-   ```
-   123456789:ABCDefGhIjKlmNoPQRstuVWxyz
-   ```
-
-#### 2. Get your chat ID
-
-1. Send a message (e.g. “hello”) to your new bot in Telegram.
-
-2. Open this URL in your browser (replace `<TOKEN>` with your bot token):
-
-   ```
-   https://api.telegram.org/bot<TOKEN>/getUpdates
-   ```
-
-3. Copy the `"chat":{"id":<YOUR_CHAT_ID>}` value from the JSON response.
-
-#### 3. Store as environment variables (or in Semaphore secrets)
-
-To keep credentials safe, set them as environment variables:
-
-```bash
-export TELEGRAM_BOT_TOKEN=123456789:ABCDefGhIjKlmNoPQRstuVWxyz
-export TELEGRAM_CHAT_ID=987654321
-```
-
-Or, if you use Semaphore, create a **secret group**:
-
-```yaml
-TELEGRAM_BOT_TOKEN: 123456789:ABCDefGhIjKlmNoPQRstuVWxyz
-TELEGRAM_CHAT_ID: 987654321
-```
-
-Then attach that secret to your Semaphore template.
-
-#### 4. Verify by sending a test message
-
-```bash
-curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
-     -d chat_id=$TELEGRAM_CHAT_ID \
-     -d text="✅ Telegram notifications configured successfully!"
-```
-
----
-
-## 🚀 Examples
-
-### Check disk usage and alert if >80%
-
-```bash
-ansible-playbook "Ansible Playbooks/ubuntu/upd-apt.yaml"
-```
-
-### Check for pending reboots and send notification
-
-```bash
-ansible-playbook "Ansible Playbooks/ubuntu/maint-reboot-required.yaml"
-```
-
-### Install QEMU Guest Agent on all VMs
-
-```bash
-ansible-playbook "Ansible Playbooks/proxmox/inst-qemu-agent.yaml" -e "target_group=VMs"
-```
-
----
-
-## 🧱 Dependencies
-
-* [Ansible](https://www.ansible.com/) ≥ 2.14
-* SSH access to target systems
-* Supported OS types: Ubuntu, Debian, Proxmox, Docker hosts
-
-Optional:
-
-* [Semaphore](https://github.com/ansible-semaphore/semaphore) for web-based automation
-* Telegram bot (for alerting playbooks)
-
----
-
-## 📬 Contributing
-
-You can extend the collection by adding new playbooks to the relevant category folder.
-Follow existing naming conventions and ensure each playbook:
-
-* Uses `target_group` for host targeting
-* Includes comments and clear task names
-* Is tested on the latest Ansible version
-
----
+Never commit secrets, real host names, addresses or internal URLs: this
+repository is public.
 
 ## 🏁 License
 
-This repository is licensed under the **MIT License**.
-You’re free to use and adapt it for personal or organizational use.
-
----
-
-### 🧠 Maintainer Notes
-
-* Keep secrets (like API keys) stored in Semaphore secret groups or environment variables.
-* Use `gather_facts: no` on minimal systems like OpenWrt to avoid Python dependency errors.
-* Always test updates on a small set of hosts before running playbooks globally.
-
-
+MIT
