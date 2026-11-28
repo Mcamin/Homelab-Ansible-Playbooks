@@ -8,17 +8,27 @@
 # - Only hosts that report /run/reboot-required are rebooted, unless
 #   reboot_force=true.
 # - Default target: `patchable`. Hosts in `reboot_exclude` (list, or comma-
-#   separated string) are never rebooted
-#   (put the host that runs the automation itself there, e.g. the Semaphore host).
-# - Swarm managers: the drain/activate commands run on the node itself before
-#   the reboot and on another reachable manager afterwards.
-# - Services pinned to the node (placement constraints) can't move and are
-#   down until the node is back.
+#   separated string) are never rebooted (put the host that runs the
+#   automation itself there, e.g. the Semaphore host).
+# - `reboot_pause_services` (list, or comma-separated string): Swarm services
+#   that are scaled to 0 while the reboots run and restored to their previous
+#   replica count at the end, also when a reboot fails. Use it for automation
+#   that would act on half-rebooted nodes, e.g. a container auto-updater that
+#   starts an update round as soon as it is restarted. Only paused when at
+#   least one host is actually rebooted.
+# - After each host: services with tasks stuck in Pending (e.g. a service
+#   pinned to the node that was updated while the node was drained) get a
+#   forced update. Pending tasks first get `reboot_pending_grace` seconds to
+#   start on their own. They are listed in the summary.
+# - Stops at the first failed host; the remaining hosts are not touched.
+# - `reboot_rehearsal: true` runs everything except drain + reboot (pause,
+#   restore, pending check, summary), to test the run safely.
 # - Hosts that are switched off are skipped (reachability gate).
 # - One summary at the end.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.yml ./common/rolling-reboot.yaml -e '{"reboot_exclude": ["manager-2"]}'
+# ansible-playbook -i inventory.yml ./common/rolling-reboot.yaml \
+#   -e '{"reboot_exclude": ["manager-2"], "reboot_pause_services": ["updater_updater"]}'
 # ansible-playbook -i inventory.yml ./common/rolling-reboot.yaml -e target_group=worker-1 -e reboot_force=true
 
 - name: Reachability gate
@@ -26,37 +36,111 @@
   vars:
     gate_default_target: patchable
 
-- name: Reboot one host at a time
+- name: Find the hosts that need a reboot
   hosts: "gate_online:&patchable"
-  serial: 1
   become: true
   gather_facts: false
-  vars:
-    reboot_exclude: []
-    reboot_force: false
-    reboot_drain_timeout: 600
-    reboot_timeout: 1800
-    reboot_swarm_hosts: "{{ (groups['swarm_managers'] | d([])) + (groups['swarm_workers'] | d([])) }}"
   tasks:
     - name: Check whether a reboot is required
       ansible.builtin.stat:
         path: /run/reboot-required
-      register: rr
+      register: rr_flag
 
-    - name: Normalise the exclude list (a list, or a comma-separated string from a survey)
+    - name: Remember it
       ansible.builtin.set_fact:
-        rr_exclude: "{{ (reboot_exclude.split(',') if reboot_exclude is string else reboot_exclude) | map('trim') | select | list }}"
+        rr_needed: "{{ rr_flag.stat.exists }}"
 
-    - name: Decide
+- name: Plan the run and pause services
+  hosts: localhost
+  gather_facts: false
+  vars:
+    _exclude: "{{ reboot_exclude | d([]) }}"
+    _pause: "{{ reboot_pause_services | d([]) }}"
+  tasks:
+    - name: Work out targets, helpers and services to pause
       ansible.builtin.set_fact:
-        rr_do: "{{ (reboot_force | bool or rr.stat.exists) and inventory_hostname not in rr_exclude }}"
-        rr_swarm: "{{ inventory_hostname in reboot_swarm_hosts }}"
-        rr_result: "{{ 'excluded' if inventory_hostname in rr_exclude else ('not needed' if not (reboot_force | bool or rr.stat.exists) else 'pending') }}"
-        # A reachable manager other than this host runs the drain/activate
-        # commands. Set for every host: delegate_to is templated even when a
-        # task's condition is false.
-        rr_manager: >-
-          {{ (groups['gate_online'] | intersect(groups['swarm_managers'] | d([])) | reject('equalto', inventory_hostname) | list + [inventory_hostname]) | first }}
+        rr_exclude: "{{ (_exclude.split(',') if _exclude is string else _exclude) | map('trim') | select | list }}"
+        rr_pause: "{{ (_pause.split(',') if _pause is string else _pause) | map('trim') | select | list }}"
+        rr_all: "{{ groups['gate_online'] | d([]) | intersect(groups['patchable'] | d([])) }}"
+        rr_managers: "{{ groups['gate_online'] | d([]) | intersect(groups['swarm_managers'] | d([])) }}"
+
+    - name: Hosts that will be rebooted, in order
+      ansible.builtin.set_fact:
+        rr_targets: >-
+          {{ rr_all | reject('in', rr_exclude)
+             | select('in', rr_all | map('extract', hostvars) | selectattr('rr_needed', 'defined')
+                              | selectattr('rr_needed') | map(attribute='inventory_hostname') | list
+                         if not (reboot_force | d(false) | bool) else rr_all)
+             | list }}
+
+    - name: Pause services
+      when:
+        - rr_targets | length > 0
+        - rr_pause | length > 0
+        - rr_managers | length > 0
+      block:
+        - name: Remember the current replica counts
+          ansible.builtin.command: "docker service inspect {{ item }} --format '{% raw %}{{if .Spec.Mode.Replicated}}{{.Spec.Mode.Replicated.Replicas}}{{else}}global{{end}}{% endraw %}'"
+          loop: "{{ rr_pause }}"
+          register: rr_pause_before
+          delegate_to: "{{ rr_managers | first }}"
+          become: true
+          changed_when: false
+          failed_when: false
+
+        - name: Keep only replicated services that exist
+          ansible.builtin.set_fact:
+            rr_paused: "{{ dict(_ok | map(attribute='item') | zip(_ok | map(attribute='stdout') | map('int'))) }}"
+            rr_pause_skipped: "{{ rr_pause | difference(_ok | map(attribute='item') | list) }}"
+          vars:
+            _ok: "{{ rr_pause_before.results | selectattr('rc', 'equalto', 0) | rejectattr('stdout', 'equalto', 'global') | list }}"
+
+        - name: Scale them to 0
+          ansible.builtin.command: "docker service scale --detach {{ item.key }}=0"
+          loop: "{{ rr_paused | dict2items }}"
+          delegate_to: "{{ rr_managers | first }}"
+          become: true
+
+- name: Reboot one host at a time
+  hosts: "gate_online:&patchable"
+  serial: 1
+  # A failed or unreachable host must not abort the playbook: the services
+  # paused above still have to be restored. The next hosts are skipped instead.
+  max_fail_percentage: 100
+  become: true
+  gather_facts: false
+  vars:
+    reboot_drain_timeout: 600
+    reboot_timeout: 1800
+    reboot_pending_grace: 60
+    rr_plan: "{{ hostvars['localhost'] }}"
+    rr_swarm_hosts: "{{ (groups['swarm_managers'] | d([])) + (groups['swarm_workers'] | d([])) }}"
+  tasks:
+    - name: Decide for this host
+      ansible.builtin.set_fact:
+        rr_do: "{{ inventory_hostname in rr_plan.rr_targets }}"
+        rr_earlier_bad: >-
+          {{ rr_plan.rr_targets[:rr_plan.rr_targets.index(inventory_hostname)]
+             | map('extract', hostvars) | rejectattr('rr_result', 'defined') | list | length
+             + rr_plan.rr_targets[:rr_plan.rr_targets.index(inventory_hostname)]
+             | map('extract', hostvars) | selectattr('rr_result', 'defined')
+             | rejectattr('rr_result', 'equalto', 'rebooted') | rejectattr('rr_result', 'equalto', 'rehearsed') | list | length
+             if inventory_hostname in rr_plan.rr_targets else 0 }}
+        rr_swarm: "{{ inventory_hostname in rr_swarm_hosts }}"
+        rr_result: >-
+          {{ 'excluded' if inventory_hostname in rr_plan.rr_exclude
+             else ('not needed' if inventory_hostname not in rr_plan.rr_targets else 'pending') }}
+        # Another reachable manager runs the drain/activate commands. Set for
+        # every host: delegate_to is templated even when a task is skipped.
+        rr_manager: "{{ (rr_plan.rr_managers | reject('equalto', inventory_hostname) | list + [inventory_hostname]) | first }}"
+
+    - name: Skip because an earlier host failed
+      ansible.builtin.set_fact:
+        rr_result: "skipped (an earlier host failed)"
+        rr_do: false
+      when:
+        - rr_do | bool
+        - rr_earlier_bad | int > 0
 
     - name: Reboot sequence
       when: rr_do | bool
@@ -71,7 +155,7 @@
           ansible.builtin.command: "docker node update --availability drain {{ rr_node.stdout }}"
           delegate_to: "{{ rr_manager }}"
           changed_when: true
-          when: rr_swarm | bool
+          when: rr_swarm | bool and not (reboot_rehearsal | d(false) | bool)
 
         - name: Wait until no service task runs on the node any more
           ansible.builtin.shell: "docker node ps {{ rr_node.stdout }} --filter desired-state=running -q | wc -l"
@@ -82,11 +166,12 @@
           delay: 10
           changed_when: false
           failed_when: false
-          when: rr_swarm | bool
+          when: rr_swarm | bool and not (reboot_rehearsal | d(false) | bool)
 
         - name: Reboot
           ansible.builtin.reboot:
             reboot_timeout: "{{ reboot_timeout }}"
+          when: not (reboot_rehearsal | d(false) | bool)
 
         - name: Wait until the Swarm node is Ready again
           ansible.builtin.command: "docker node inspect {{ rr_node.stdout }} --format '{% raw %}{{.Status.State}}{% endraw %}'"
@@ -102,11 +187,11 @@
           ansible.builtin.command: "docker node update --availability active {{ rr_node.stdout }}"
           delegate_to: "{{ rr_manager }}"
           changed_when: true
-          when: rr_swarm | bool
+          when: rr_swarm | bool and not (reboot_rehearsal | d(false) | bool)
 
         - name: Record success
           ansible.builtin.set_fact:
-            rr_result: rebooted
+            rr_result: "{{ 'rehearsed' if reboot_rehearsal | d(false) | bool else 'rebooted' }}"
       rescue:
         - name: Record the failure
           ansible.builtin.set_fact:
@@ -120,31 +205,104 @@
             - rr_swarm | bool
             - rr_node.stdout is defined
 
-        - name: Stop the rolling reboot here
-          ansible.builtin.fail:
-            msg: "Reboot of {{ inventory_hostname }} failed; the remaining hosts were not touched."
+    - name: Services with tasks stuck in Pending
+      when:
+        - rr_do | bool
+        - rr_swarm | bool
+        - rr_result in ['rebooted', 'rehearsed']
+      block:
+        # Retries print "Task failed" lines while tasks are still pending; that is expected.
+        - name: Give pending tasks time to start on their own
+          ansible.builtin.shell: |
+            for s in $(docker service ls --format '{% raw %}{{.Name}} {{.Replicas}}{% endraw %}' | awk '{split($2,a,"/"); if (a[1]!=a[2]) print $1}'); do
+              docker service ps "$s" --filter desired-state=running --format '{% raw %}{{.CurrentState}}{% endraw %}' | grep -q '^Pending' && echo "$s"
+            done; true
+          delegate_to: "{{ rr_manager }}"
+          register: rr_pending
+          until: rr_pending.stdout_lines | length == 0
+          retries: "{{ (reboot_pending_grace | int / 10) | int }}"
+          delay: 10
+          changed_when: false
+          failed_when: false
 
-- name: Send the summary
+        - name: Force a new task for each of them
+          ansible.builtin.command: "docker service update --detach --force {{ item }}"
+          loop: "{{ rr_pending.stdout_lines }}"
+          delegate_to: "{{ rr_manager }}"
+          changed_when: true
+
+        - name: Check again after the forced update
+          ansible.builtin.shell: |
+            sleep 20
+            for s in {{ rr_pending.stdout_lines | map('quote') | join(' ') }}; do
+              docker service ps "$s" --filter desired-state=running --format '{% raw %}{{.CurrentState}}{% endraw %}' | grep -q '^Pending' && echo "$s"
+            done; true
+          delegate_to: "{{ rr_manager }}"
+          register: rr_still_pending
+          changed_when: false
+          when: rr_pending.stdout_lines | length > 0
+
+        - name: Record the pending-task result
+          ansible.builtin.set_fact:
+            rr_forced: "{{ rr_pending.stdout_lines }}"
+            rr_stuck: "{{ rr_still_pending.stdout_lines | d([]) }}"
+
+    - name: Mark a failed reboot as failed for the run
+      ansible.builtin.fail:
+        msg: "Reboot of {{ inventory_hostname }} failed; the remaining hosts were not touched."
+      when: rr_result is match('failed')
+
+- name: Restore paused services and send the summary
   hosts: localhost
   gather_facts: false
   vars:
     rr_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
     rr_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    rr_results: "{{ rr_hosts | map('extract', hostvars) | selectattr('rr_result', 'defined') | list }}"
+    rr_bad: >-
+      {{ rr_targets | reject('in', rr_results | selectattr('rr_result', 'in', ['rebooted', 'rehearsed'])
+                                             | map(attribute='inventory_hostname') | list) | list }}
+    rr_helper: "{{ (rr_managers | reject('in', rr_bad) | list + rr_managers) | first | d('') }}"
   tasks:
+    - name: Restore the paused services
+      ansible.builtin.command: "docker service scale --detach {{ item.key }}={{ item.value }}"
+      loop: "{{ (rr_paused | d({})) | dict2items }}"
+      delegate_to: "{{ rr_helper }}"
+      become: true
+      register: rr_restore
+      failed_when: false
+      when: rr_helper | length > 0
+
     - name: Build the summary
       ansible.builtin.set_fact:
-        notify_title: "Rolling reboot: {{ rr_hosts | map('extract', hostvars) | selectattr('rr_result', 'defined') | selectattr('rr_result', 'equalto', 'rebooted') | list | length }} rebooted"
-        notify_priority: "{{ 4 if (rr_hosts | map('extract', hostvars) | selectattr('rr_result', 'defined') | map(attribute='rr_result') | select('match', 'failed') | list | length > 0) else 3 }}"
+        notify_title: >-
+          Rolling reboot{{ ' rehearsal' if reboot_rehearsal | d(false) | bool else '' }}:
+          {{ rr_results | selectattr('rr_result', 'in', ['rebooted', 'rehearsed']) | list | length }} of {{ rr_targets | length }} done
+        notify_priority: "{{ 4 if (rr_bad | length > 0 or (rr_hosts | map('extract', hostvars) | map(attribute='rr_stuck', default=[]) | flatten | length > 0) or (rr_restore.results | d([]) | rejectattr('skipped', 'defined') | rejectattr('rc', 'equalto', 0) | list | length > 0)) else 3 }}"
         notify_tags: ["arrows_counterclockwise"]
         notify_message: |-
           {% for h in rr_hosts %}
           {% set r = hostvars[h].rr_result | d('not reached (an earlier host failed)') %}
-          {{ '🔁' if r == 'rebooted' else ('❌' if r is match('failed') else '·') }} {{ h }}: {{ r }}
+          {{ '🔁' if r in ['rebooted', 'rehearsed'] else ('❌' if (r is match('failed') or r is match('not reached')) else '·') }} {{ h }}: {{ r }}{% if hostvars[h].rr_forced | d([]) | length > 0 %} · restarted pending: {{ hostvars[h].rr_forced | join(', ') }}{% endif %}{% if hostvars[h].rr_stuck | d([]) | length > 0 %} · STILL PENDING: {{ hostvars[h].rr_stuck | join(', ') }}{% endif %}
+
           {% endfor %}
           {% for h in rr_offline %}
           ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
           {% endfor %}
+          {% if (rr_paused | d({})) | length > 0 %}
+
+          {% if rr_pause_skipped | d([]) | length > 0 %}Not paused (missing or global): {{ rr_pause_skipped | join(', ') }}
+          {% endif %}
+          Paused during the run: {% for r in rr_restore.results | d([]) %}{{ r.item.key }} ({{ 'restored to ' ~ r.item.value if (r.rc | d(1)) == 0 else 'RESTORE FAILED, scale it back by hand' }}){{ ', ' if not loop.last else '' }}{% endfor %}
+          {% endif %}
 
     - name: Notify
       ansible.builtin.include_role:
         name: notify
+
+    - name: End as failed when a host failed or a service was not restored
+      ansible.builtin.fail:
+        msg: "Rolling reboot incomplete: {{ rr_bad | join(', ') or 'a paused service could not be restored' }}"
+      when: >-
+        rr_bad | length > 0
+        or (rr_restore.results | d([]) | rejectattr('skipped', 'defined') | rejectattr('rc', 'equalto', 0) | list | length > 0)
