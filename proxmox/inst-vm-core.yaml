@@ -2,12 +2,11 @@
 # 🧩 Playbook: inst-vm-core.yaml
 # 📘 Description:
 # Installs essential packages for virtual machines running on Proxmox or other QEMU/KVM-based
-# hypervisors. It includes system monitoring, network file system support, and the QEMU guest
-# agent for hypervisor integration. Ensures the qemu-guest-agent service is enabled and running.
+# hypervisors: NFS client support and the QEMU guest agent. Ensures the qemu-guest-agent
+# service is enabled and running.
 #
 # 🔧 Notes:
 # - Intended for virtual machines (not physical servers).
-# - The `prometheus-node-exporter` provides system metrics for monitoring.
 # - The `nfs-common` package enables NFS client functionality.
 # - The `qemu-guest-agent` allows communication between the VM and its hypervisor.
 # - Requires sudo/root privileges.
@@ -28,6 +27,7 @@
           - nfs-common
           - qemu-guest-agent
         update_cache: true
+        lock_timeout: 600
 
     - name: Start guest qemu-guest-agent
       ansible.builtin.service:
