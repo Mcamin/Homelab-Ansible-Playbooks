@@ -1,69 +1,91 @@
 ---
-# 🧩 Playbook: update-opkg.yaml
+# 🧩 Playbook: upd-opkg.yaml
 # 📘 Description:
-# Updates and upgrades software packages on OpenWrt-based routers using `opkg`.
-# The playbook lists upgradable packages, upgrades them, and checks if a reboot
-# is required (based on whether `libc` or `kernel` packages were updated).
-# It safely reboots the router when needed and waits for it to come back online.
+# Package report for OpenWrt routers, with an optional upgrade of a short,
+# explicit list of packages. Works with opkg (OpenWrt ≤ 24.10) and apk
+# (OpenWrt 25.x and later).
 #
 # 🔧 Notes:
-# - Designed specifically for **OpenWrt routers** using the lightweight `opkg` package manager.
-# - Uses the `raw` module because OpenWrt typically does not include Python by default.
-# - Automatically detects when a reboot is required and triggers it safely.
-# - Waits for SSH (port 22) to become available again after a reboot.
-# - Does not gather facts to avoid Python dependency errors.
-# - Requires SSH access to the router and `become: yes` privileges.
-#
-# ⚙️ Requirements:
-# - Router must allow SSH connections and have `opkg` installed.
-# - The control node (Ansible host) must be able to connect to the router via SSH.
+# - Default: REPORT ONLY. Lists the upgradable packages and sends one summary.
+# - OpenWrt advises against upgrading all packages in place: core packages
+#   can get out of step with the firmware (ABI mismatch) and the kernel can't
+#   be updated this way at all. Use (attended) sysupgrade for firmware updates.
+# - With `openwrt_apply=true`, only packages whose name matches one of the
+#   regular expressions in `openwrt_allow` are upgraded, e.g.
+#   -e '{"openwrt_apply": true, "openwrt_allow": ["^luci-", "^adblock"]}'
+# - Never reboots.
+# - Uses the `raw` module: OpenWrt usually has no Python.
 #
 # 🧠 Example usage:
-# ansible-playbook -i inventory.ini ./openwrt/update-opkg.yaml
-#
-# 🧩 Example inventory entry:
-# [openwrt]
-# 192.168.1.1 ansible_user=root ansible_connection=ssh
+# ansible-playbook -i inventory.yml ./openwrt/upd-opkg.yaml
 
-- name: Update and check OpenWrt router safely
-  hosts: openwrt
+- name: OpenWrt package report
+  hosts: "{{ target_group | d('openwrt') }}"
+  gather_facts: false
   ignore_unreachable: true
-  gather_facts: no
-  become: yes
-
+  vars:
+    openwrt_apply: false
+    openwrt_allow: []
   tasks:
-    - name: Update package lists
-      ansible.builtin.raw: opkg update
-      register: update_result
+    - name: Detect the package manager
+      ansible.builtin.raw: command -v apk >/dev/null 2>&1 && echo apk || echo opkg
+      register: openwrt_pm_raw
+      changed_when: false
+      check_mode: false
 
-    - name: Get list of upgradable packages
-      ansible.builtin.raw: opkg list-upgradable | cut -d ' ' -f1
-      register: upgradable
+    - name: Refresh the package lists
+      ansible.builtin.raw: "{{ 'apk update' if openwrt_pm_raw.stdout | trim == 'apk' else 'opkg update' }}"
+      changed_when: false
+      check_mode: false
+      when: openwrt_pm_raw is not unreachable
 
-    - name: Show upgradable packages
-      ansible.builtin.debug:
-        msg: "{{ upgradable.stdout_lines | default(['No packages need upgrading.']) }}"
+    - name: List upgradable packages
+      ansible.builtin.raw: >-
+        {{ "apk list --upgradable 2>/dev/null | sed -E 's/-[0-9][^ ]* .*//'"
+           if openwrt_pm_raw.stdout | trim == 'apk'
+           else "opkg list-upgradable | cut -d ' ' -f1" }}
+      register: openwrt_list
+      changed_when: false
+      check_mode: false
+      when: openwrt_pm_raw is not unreachable
 
-    - name: Upgrade all upgradable packages (if any)
-      ansible.builtin.raw: opkg upgrade {{ upgradable.stdout_lines | join(' ') }}
-      when: upgradable.stdout is defined and upgradable.stdout != ""
-      register: upgrade_result
-
-    - name: Check if a reboot is likely needed (kernel/libc updated)
+    - name: Work out which packages may be upgraded
       ansible.builtin.set_fact:
-        reboot_needed: "{{ 'libc' in upgradable.stdout or 'kernel' in upgradable.stdout }}"
-      when: upgradable.stdout is defined
+        openwrt_pm: "{{ openwrt_pm_raw.stdout | d('') | trim }}"
+        openwrt_pending: "{{ openwrt_list.stdout_lines | d([]) | map('trim') | select | list }}"
+        openwrt_selected: >-
+          {{ openwrt_list.stdout_lines | d([]) | map('trim') | select
+             | select('search', '(' ~ (openwrt_allow | join(')|(')) ~ ')') | list
+             if openwrt_allow | length > 0 else [] }}
+      when: openwrt_pm_raw is not unreachable
 
-    - name: Reboot router if needed
-      ansible.builtin.raw: sleep 3 && reboot
-      when: reboot_needed | default(false)
-      async: 0
-      poll: 0
+    - name: Upgrade the allowed packages
+      ansible.builtin.raw: "{{ openwrt_pm }} {{ 'add --upgrade' if openwrt_pm == 'apk' else 'upgrade' }} {{ openwrt_selected | join(' ') }}"
+      register: openwrt_upgrade
+      when:
+        - openwrt_pm_raw is not unreachable
+        - openwrt_apply | bool
+        - openwrt_selected | length > 0
 
-    - name: Wait for router to come back
-      ansible.builtin.wait_for:
-        host: "{{ inventory_hostname }}"
-        port: 22
-        delay: 20
-        timeout: 300
-      when: reboot_needed | default(false)
+    - name: Send the summary
+      ansible.builtin.include_role:
+        name: notify
+        apply:
+          delegate_to: localhost
+      vars:
+        notify_title: "OpenWrt {{ inventory_hostname }}: {{ openwrt_pending | d([]) | length }} package(s) upgradable"
+        notify_priority: 2
+        notify_tags: ["satellite_antenna"]
+        notify_message: |-
+          {% if openwrt_pm_raw is unreachable %}
+          ⏭ skipped (not reachable)
+          {% else %}
+          Package manager: {{ openwrt_pm }}
+          {% if openwrt_apply | bool and openwrt_selected | length > 0 %}
+          ✅ upgraded: {{ openwrt_selected | join(', ') }}
+          {% elif openwrt_pending | length > 0 %}
+          Report only. Upgradable: {{ openwrt_pending | join(', ') }}
+          {% else %}
+          Everything is up to date.
+          {% endif %}
+          {% endif %}
