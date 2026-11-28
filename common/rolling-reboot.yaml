@@ -7,7 +7,8 @@
 # 🔧 Notes:
 # - Only hosts that report /run/reboot-required are rebooted, unless
 #   reboot_force=true.
-# - Default target: `patchable`. Hosts in `reboot_exclude` are never rebooted
+# - Default target: `patchable`. Hosts in `reboot_exclude` (list, or comma-
+#   separated string) are never rebooted
 #   (put the host that runs the automation itself there, e.g. the Semaphore host).
 # - Swarm managers: the drain/activate commands run on the node itself before
 #   the reboot and on another reachable manager afterwards.
@@ -42,11 +43,15 @@
         path: /run/reboot-required
       register: rr
 
+    - name: Normalise the exclude list (a list, or a comma-separated string from a survey)
+      ansible.builtin.set_fact:
+        rr_exclude: "{{ (reboot_exclude.split(',') if reboot_exclude is string else reboot_exclude) | map('trim') | select | list }}"
+
     - name: Decide
       ansible.builtin.set_fact:
-        rr_do: "{{ (reboot_force | bool or rr.stat.exists) and inventory_hostname not in reboot_exclude }}"
+        rr_do: "{{ (reboot_force | bool or rr.stat.exists) and inventory_hostname not in rr_exclude }}"
         rr_swarm: "{{ inventory_hostname in reboot_swarm_hosts }}"
-        rr_result: "{{ 'excluded' if inventory_hostname in reboot_exclude else ('not needed' if not (reboot_force | bool or rr.stat.exists) else 'pending') }}"
+        rr_result: "{{ 'excluded' if inventory_hostname in rr_exclude else ('not needed' if not (reboot_force | bool or rr.stat.exists) else 'pending') }}"
         # A reachable manager other than this host runs the drain/activate
         # commands. Set for every host: delegate_to is templated even when a
         # task's condition is false.
