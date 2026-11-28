@@ -15,6 +15,11 @@
       tags: "{{ notify_tags }}"
     headers: "{{ {'Authorization': 'Bearer ' ~ notify_ntfy_token} if (notify_ntfy_token | length > 0) else {} }}"
     status_code: 200
+  # ntfy may itself be restarting (e.g. right after a rolling reboot of its host)
+  register: notify_send
+  until: notify_send is succeeded
+  retries: 12
+  delay: 15
   delegate_to: localhost
   run_once: true
   check_mode: false          # the summary of a dry run is still worth sending
