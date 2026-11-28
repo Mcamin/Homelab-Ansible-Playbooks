@@ -1,0 +1,12 @@
+---
+# Example settings. Real values belong in your runner (Semaphore environment,
+# extra vars or environment variables), not in this repository.
+
+# ntfy server (base URL) and topic for run summaries. Environment variables
+# NTFY_SERVER / NTFY_TOPIC / NTFY_TOKEN are used when these are not set.
+# notify_ntfy_server: https://ntfy.example.org
+# notify_ntfy_topic: ansible
+
+# Disk usage thresholds for the health report, in percent.
+# health_disk_warn: 80
+# health_disk_crit: 90
