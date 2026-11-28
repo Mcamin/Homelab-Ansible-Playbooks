@@ -1,0 +1,14 @@
+---
+# Handlers are not covered by the check_mode applied to the role, so they are
+# guarded explicitly: a drift check must never restart anything.
+- name: Restart journald
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+  when: baseline_apply | d(false) | bool
+
+- name: Reload sshd
+  ansible.builtin.systemd:
+    name: ssh
+    state: reloaded
+  when: baseline_apply | d(false) | bool

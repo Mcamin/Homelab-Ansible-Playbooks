@@ -1,0 +1,124 @@
+---
+# Apply (or, in check mode, compare) the common host settings and record
+# what differs in the fact `baseline_result`.
+- name: Time zone
+  community.general.timezone:
+    name: "{{ baseline_timezone }}"
+  register: baseline_tz
+  when: baseline_timezone_enabled | bool
+
+- name: journald size limit
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/50-baseline.conf
+    content: |
+      # Managed by Ansible (baseline role)
+      [Journal]
+      SystemMaxUse={{ baseline_journald_max_use }}
+    owner: root
+    group: root
+    mode: "0644"
+  register: baseline_journald
+  notify: Restart journald
+  when: baseline_journald_enabled | bool
+
+- name: Docker log limits
+  when:
+    - baseline_docker_logs_enabled | bool
+  block:
+    - name: Check whether Docker is installed
+      ansible.builtin.stat:
+        path: /etc/docker
+      register: baseline_docker_dir
+
+    - name: Read the current daemon.json
+      ansible.builtin.slurp:
+        src: /etc/docker/daemon.json
+      register: baseline_daemon_raw
+      failed_when: false
+      when: baseline_docker_dir.stat.exists
+
+    - name: Work out the merged daemon.json
+      ansible.builtin.set_fact:
+        baseline_daemon_current: >-
+          {{ (baseline_daemon_raw.content | b64decode | from_json)
+             if (baseline_daemon_raw.content is defined) else {} }}
+      when: baseline_docker_dir.stat.exists
+
+    - name: Work out the wanted daemon.json
+      ansible.builtin.set_fact:
+        baseline_daemon_wanted: >-
+          {{ baseline_daemon_current
+             | combine({'log-driver': baseline_daemon_current['log-driver'] | d('json-file'),
+                        'log-opts': (baseline_daemon_current['log-opts'] | d({}))
+                                    | combine({'max-size': baseline_docker_log_max_size,
+                                               'max-file': baseline_docker_log_max_file | string})}) }}
+      when: baseline_docker_dir.stat.exists
+
+    # Compare the parsed JSON, not the text: daemon.json often holds runtime
+    # and GPU settings, so it is only rewritten when a log setting really differs.
+    - name: Write daemon.json with log limits (other keys kept)
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: "{{ baseline_daemon_wanted | to_nice_json(indent=2) }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: baseline_docker
+      when:
+        - baseline_docker_dir.stat.exists
+        - (baseline_daemon_current['log-driver'] | d('json-file')) in ['json-file', 'local']
+        - baseline_daemon_wanted != baseline_daemon_current
+
+- name: Packages
+  ansible.builtin.apt:
+    name: "{{ baseline_packages }}"
+    state: present
+    lock_timeout: 600
+  register: baseline_pkgs
+  when:
+    - baseline_packages_enabled | bool
+    - baseline_packages | length > 0
+
+- name: Folders in the user's home
+  when: baseline_user_dirs_enabled | bool
+  block:
+    - name: Look up the user's home directory
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ baseline_user | d(ansible_user) }}"
+
+    - name: Create the folders
+      ansible.builtin.file:
+        path: "{{ ansible_facts.getent_passwd[baseline_user | d(ansible_user)][4] }}/{{ item }}"
+        state: directory
+        owner: "{{ baseline_user | d(ansible_user) }}"
+      loop: "{{ baseline_user_dirs }}"
+      register: baseline_dirs
+
+- name: SSH hardening drop-in
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/50-baseline.conf
+    content: |
+      # Managed by Ansible (baseline role)
+      {% for k, v in baseline_ssh_settings.items() %}
+      {{ k }} {{ v }}
+      {% endfor %}
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  register: baseline_ssh
+  notify: Reload sshd
+  when: baseline_ssh_enabled | bool
+
+- name: Record the result for the summary
+  ansible.builtin.set_fact:
+    baseline_result:
+      drift: >-
+        {{ ([] 
+            + (['time zone → ' ~ baseline_timezone] if baseline_tz is changed else [])
+            + (['journald limit'] if baseline_journald is changed else [])
+            + (['docker log limits (restart dockerd to apply)'] if baseline_docker is changed else [])
+            + (['packages: ' ~ baseline_packages | join(', ')] if baseline_pkgs is changed else [])
+            + (['home folders: ' ~ (baseline_dirs.results | d([]) | selectattr('changed') | map(attribute='item') | join(', '))] if baseline_dirs is changed else [])
+            + (['ssh hardening'] if baseline_ssh is changed else [])) }}

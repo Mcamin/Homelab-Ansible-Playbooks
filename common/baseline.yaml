@@ -1,0 +1,73 @@
+---
+# 🧩 Playbook: baseline.yaml
+# 📘 Description:
+# Common settings for every Debian/Ubuntu host (role `baseline`):
+# time zone, journald size limit, Docker log limits, a few packages, standard
+# folders in the user's home and (optional) an SSH hardening drop-in.
+#
+# 🔧 Notes:
+# - DEFAULT IS A DRIFT CHECK: runs in check mode and only reports which hosts
+#   differ from the baseline. Nothing changes until you pass baseline_apply=true.
+# - Docker log limits are merged into an existing daemon.json (other keys stay).
+#   They apply after the next dockerd restart (for example the next Docker
+#   package update); this playbook never restarts Docker.
+# - SSH hardening is off by default (baseline_ssh_enabled).
+# - Settings: roles/baseline/defaults/main.yml.
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./common/baseline.yaml                         # drift report
+# ansible-playbook -i inventory.yml ./common/baseline.yaml -e baseline_apply=true  # apply
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: reachability-gate.yaml
+  vars:
+    gate_default_target: patchable
+
+- name: Baseline
+  hosts: "gate_online:&patchable"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Apply or compare the baseline
+      ansible.builtin.include_role:
+        name: baseline
+        apply:
+          check_mode: "{{ not (baseline_apply | d(false) | bool) }}"
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    bl_apply: "{{ baseline_apply | d(false) | bool }}"
+    bl_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    bl_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    bl_done: "{{ bl_hosts | map('extract', hostvars) | selectattr('baseline_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    bl_failed: "{{ bl_hosts | difference(bl_done) }}"
+    bl_drifted: "{{ bl_done | map('extract', hostvars) | selectattr('baseline_result.drift') | map(attribute='inventory_hostname') | list }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: >-
+          {{ ('Baseline applied: ' ~ bl_drifted | length ~ ' host(s) changed') if bl_apply
+             else ('Baseline drift: ' ~ bl_drifted | length ~ ' of ' ~ bl_done | length ~ ' host(s) differ') }}
+        notify_priority: "{{ 4 if bl_failed | length > 0 else 3 }}"
+        notify_tags: ["triangular_ruler"]
+        notify_message: |-
+          {% for h in bl_done %}
+          {% set d = hostvars[h].baseline_result.drift %}
+          {{ '✅' if d | length == 0 else ('🔧' if bl_apply else '⚠️') }} {{ h }}{{ (': ' ~ d | join(', ')) if d | length > 0 else ': as expected' }}
+          {% endfor %}
+          {% for h in bl_failed %}
+          ❌ {{ h }}: failed, see the run log
+          {% endfor %}
+          {% for h in bl_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+          {% if not bl_apply and bl_drifted | length > 0 %}
+
+          Drift check only, nothing changed. Run with baseline_apply=true to apply.
+          {% endif %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify

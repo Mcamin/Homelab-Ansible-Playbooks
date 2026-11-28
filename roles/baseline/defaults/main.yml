@@ -1,0 +1,34 @@
+---
+# Each item can be switched off with its *_enabled flag.
+
+# Time zone (IANA name).
+baseline_timezone_enabled: true
+baseline_timezone: Etc/UTC
+
+# journald: cap the size of the persistent journal.
+baseline_journald_enabled: true
+baseline_journald_max_use: 500M
+
+# Docker: default log limits for new containers (json-file / local driver).
+# Merged into an existing /etc/docker/daemon.json; other keys are kept.
+# Takes effect only after dockerd restarts and for containers created after
+# that. The role never restarts Docker; the summary says when one is needed.
+baseline_docker_logs_enabled: true
+baseline_docker_log_max_size: 10m
+baseline_docker_log_max_file: "3"
+
+# Packages every host should have.
+baseline_packages_enabled: true
+baseline_packages: [trash-cli]
+
+# Folders in the home of `baseline_user` (default: the connection user).
+baseline_user_dirs_enabled: true
+baseline_user_dirs: [logs, backups, scripts]
+
+# SSH hardening drop-in. OFF by default: make sure key login works for every
+# account you need before you switch it on.
+baseline_ssh_enabled: false
+baseline_ssh_settings:
+  PasswordAuthentication: "no"
+  KbdInteractiveAuthentication: "no"
+  PermitRootLogin: prohibit-password
