@@ -1,0 +1,145 @@
+---
+# 🧩 Playbook: rolling-reboot.yaml
+# 📘 Description:
+# Reboots hosts one at a time. Docker Swarm nodes are drained first, so their
+# services move to other nodes, and set back to active once they are Ready.
+#
+# 🔧 Notes:
+# - Only hosts that report /run/reboot-required are rebooted, unless
+#   reboot_force=true.
+# - Default target: `patchable`. Hosts in `reboot_exclude` are never rebooted
+#   (put the host that runs the automation itself there, e.g. the Semaphore host).
+# - Swarm managers: the drain/activate commands run on the node itself before
+#   the reboot and on another reachable manager afterwards.
+# - Services pinned to the node (placement constraints) can't move and are
+#   down until the node is back.
+# - Hosts that are switched off are skipped (reachability gate).
+# - One summary at the end.
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./common/rolling-reboot.yaml -e '{"reboot_exclude": ["manager-2"]}'
+# ansible-playbook -i inventory.yml ./common/rolling-reboot.yaml -e target_group=worker-1 -e reboot_force=true
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: reachability-gate.yaml
+  vars:
+    gate_default_target: patchable
+
+- name: Reboot one host at a time
+  hosts: "gate_online:&patchable"
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    reboot_exclude: []
+    reboot_force: false
+    reboot_drain_timeout: 600
+    reboot_timeout: 1800
+    reboot_swarm_hosts: "{{ (groups['swarm_managers'] | d([])) + (groups['swarm_workers'] | d([])) }}"
+  tasks:
+    - name: Check whether a reboot is required
+      ansible.builtin.stat:
+        path: /run/reboot-required
+      register: rr
+
+    - name: Decide
+      ansible.builtin.set_fact:
+        rr_do: "{{ (reboot_force | bool or rr.stat.exists) and inventory_hostname not in reboot_exclude }}"
+        rr_swarm: "{{ inventory_hostname in reboot_swarm_hosts }}"
+        rr_result: "{{ 'excluded' if inventory_hostname in reboot_exclude else ('not needed' if not (reboot_force | bool or rr.stat.exists) else 'pending') }}"
+        # A reachable manager other than this host runs the drain/activate
+        # commands. Set for every host: delegate_to is templated even when a
+        # task's condition is false.
+        rr_manager: >-
+          {{ (groups['gate_online'] | intersect(groups['swarm_managers'] | d([])) | reject('equalto', inventory_hostname) | list + [inventory_hostname]) | first }}
+
+    - name: Reboot sequence
+      when: rr_do | bool
+      block:
+        - name: Swarm node ID
+          ansible.builtin.command: "docker info --format '{% raw %}{{.Swarm.NodeID}}{% endraw %}'"
+          register: rr_node
+          changed_when: false
+          when: rr_swarm | bool
+
+        - name: Drain the Swarm node
+          ansible.builtin.command: "docker node update --availability drain {{ rr_node.stdout }}"
+          delegate_to: "{{ rr_manager }}"
+          changed_when: true
+          when: rr_swarm | bool
+
+        - name: Wait until no service task runs on the node any more
+          ansible.builtin.shell: "docker node ps {{ rr_node.stdout }} --filter desired-state=running -q | wc -l"
+          delegate_to: "{{ rr_manager }}"
+          register: rr_tasks
+          until: rr_tasks.stdout | int == 0
+          retries: "{{ (reboot_drain_timeout | int / 10) | int }}"
+          delay: 10
+          changed_when: false
+          failed_when: false
+          when: rr_swarm | bool
+
+        - name: Reboot
+          ansible.builtin.reboot:
+            reboot_timeout: "{{ reboot_timeout }}"
+
+        - name: Wait until the Swarm node is Ready again
+          ansible.builtin.command: "docker node inspect {{ rr_node.stdout }} --format '{% raw %}{{.Status.State}}{% endraw %}'"
+          delegate_to: "{{ rr_manager }}"
+          register: rr_state
+          until: rr_state.stdout == 'ready'
+          retries: 60
+          delay: 10
+          changed_when: false
+          when: rr_swarm | bool
+
+        - name: Set the Swarm node back to active
+          ansible.builtin.command: "docker node update --availability active {{ rr_node.stdout }}"
+          delegate_to: "{{ rr_manager }}"
+          changed_when: true
+          when: rr_swarm | bool
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            rr_result: rebooted
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            rr_result: "failed: {{ ansible_failed_result.msg | d('see the run log') }}"
+
+        - name: Try to set the Swarm node back to active
+          ansible.builtin.command: "docker node update --availability active {{ rr_node.stdout }}"
+          delegate_to: "{{ rr_manager }}"
+          failed_when: false
+          when:
+            - rr_swarm | bool
+            - rr_node.stdout is defined
+
+        - name: Stop the rolling reboot here
+          ansible.builtin.fail:
+            msg: "Reboot of {{ inventory_hostname }} failed; the remaining hosts were not touched."
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    rr_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+    rr_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups['patchable'] | d([])) | sort }}"
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "Rolling reboot: {{ rr_hosts | map('extract', hostvars) | selectattr('rr_result', 'defined') | selectattr('rr_result', 'equalto', 'rebooted') | list | length }} rebooted"
+        notify_priority: "{{ 4 if (rr_hosts | map('extract', hostvars) | selectattr('rr_result', 'defined') | map(attribute='rr_result') | select('match', 'failed') | list | length > 0) else 3 }}"
+        notify_tags: ["arrows_counterclockwise"]
+        notify_message: |-
+          {% for h in rr_hosts %}
+          {% set r = hostvars[h].rr_result | d('not reached (an earlier host failed)') %}
+          {{ '🔁' if r == 'rebooted' else ('❌' if r is match('failed') else '·') }} {{ h }}: {{ r }}
+          {% endfor %}
+          {% for h in rr_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
