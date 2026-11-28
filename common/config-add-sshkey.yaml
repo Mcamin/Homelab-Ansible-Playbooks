@@ -38,28 +38,27 @@
   ignore_unreachable: true
   become: true
 
-  vars:
-    ssh_user: "{{ ssh_user | default('ubuntu') }}"
-    ssh_key_path: "{{ ssh_key_path | default('~/.ssh/id_rsa.pub') }}"
-
+  # No `vars:` block on purpose: `ssh_user: "{{ ssh_user | default(...) }}"`
+  # refers to itself and fails with "recursive loop detected" whenever the
+  # variable is not passed in. The defaults are applied inline instead.
   tasks:
     - name: Create user if not present
       ansible.builtin.user:
-        name: "{{ ssh_user }}"
+        name: "{{ ssh_user | d('ubuntu') }}"
         state: present
         create_home: true
         shell: /bin/bash
 
     - name: Create .ssh directory
       ansible.builtin.file:
-        path: "/home/{{ ssh_user }}/.ssh"
+        path: "/home/{{ ssh_user | d('ubuntu') }}/.ssh"
         state: directory
-        owner: "{{ ssh_user }}"
-        group: "{{ ssh_user }}"
+        owner: "{{ ssh_user | d('ubuntu') }}"
+        group: "{{ ssh_user | d('ubuntu') }}"
         mode: "0700"
 
     - name: Install public key
       ansible.posix.authorized_key:
-        user: "{{ ssh_user }}"
-        key: "{{ lookup('file', ssh_key_path) }}"
+        user: "{{ ssh_user | d('ubuntu') }}"
+        key: "{{ lookup('file', ssh_key_path | d('~/.ssh/id_rsa.pub')) }}"
         state: present
