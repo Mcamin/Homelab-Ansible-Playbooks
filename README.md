@@ -55,6 +55,10 @@ monitoring/
   alloy.yaml                    Grafana Alloy install + config sync (--check --diff = drift)
 openwrt/
   upd-opkg.yaml                 package report (opkg or apk), optional allow-list upgrade
+storage/
+  snapraid.yaml                 SnapRAID checks (mounts, lock, parity space, diff threshold),
+                                then starts sync + scrub on the host as a systemd unit and returns
+  files/snapraid-run.sh         the runner of that unit; sends the final ntfy summary itself
 archive/                        retired playbooks, kept for reference
 ```
 
@@ -71,6 +75,7 @@ The playbooks rely on these groups (see `inventories/example/hosts.yml`):
 | `proxmox` | Proxmox VE hosts (own playbook, never the generic apt run) |
 | `appliances` | appliance OSes such as TrueNAS: never apt |
 | `openwrt` | OpenWrt routers |
+| `snapraid` | hosts with a SnapRAID array |
 
 Host var `hypervisor: <inventory name>` on a VM lets the gate skip it quickly
 when its hypervisor is down.
@@ -115,6 +120,14 @@ ansible-playbook -i inventory.yml common/rolling-reboot.yaml -e '{"reboot_exclud
 
 # Alloy: compare, then sync from a folder with <host>/alloy/config.alloy
 ansible-playbook -i inventory.yml monitoring/alloy.yaml -e alloy_config_root=/srv/host-configs --check --diff
+
+# SnapRAID: all checks only, then start the run (sync, scrub 10 % older than 10 days)
+ansible-playbook -i inventory.yml storage/snapraid.yaml --check
+ansible-playbook -i inventory.yml storage/snapraid.yaml
+# after checking a large delete yourself
+ansible-playbook -i inventory.yml storage/snapraid.yaml -e snapraid_force_sync=true
+# work off a scrub backlog in 6-hour windows
+ansible-playbook -i inventory.yml storage/snapraid.yaml -e snapraid_sync=false -e snapraid_scrub_plan=new -e snapraid_scrub_max_hours=6
 
 # limit any playbook to a host or group
 ansible-playbook -i inventory.yml common/health-report.yaml -e target_group=worker-1
