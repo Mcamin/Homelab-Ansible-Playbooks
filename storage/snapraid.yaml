@@ -62,8 +62,8 @@
   tasks:
     - name: Check and start the SnapRAID run
       block:
-        - name: Find the home directory of the connecting user
-          ansible.builtin.command: printenv HOME
+        - name: Find the home directory of the connecting user and the host time
+          ansible.builtin.shell: printenv HOME; date '+%Y-%m-%d--%H-%M-%S'
           become: false
           register: snapraid_home
           changed_when: false
@@ -71,12 +71,12 @@
 
         - name: Work out the paths of this run
           ansible.builtin.set_fact:
-            snapraid_log_dir_eff: "{{ snapraid_log_dir if snapraid_log_dir | length > 0 else (snapraid_home.stdout | trim) ~ '/logs/snapraid' }}"
-            snapraid_runner_dir_eff: "{{ snapraid_runner_dir if snapraid_runner_dir | length > 0 else (snapraid_home.stdout | trim) ~ '/scripts/snapraid' }}"
+            snapraid_log_dir_eff: "{{ snapraid_log_dir if snapraid_log_dir | length > 0 else (snapraid_home.stdout_lines | first) ~ '/logs/snapraid' }}"
+            snapraid_runner_dir_eff: "{{ snapraid_runner_dir if snapraid_runner_dir | length > 0 else (snapraid_home.stdout_lines | first) ~ '/scripts/snapraid' }}"
 
         - name: Choose the log file of this run
           ansible.builtin.set_fact:
-            snapraid_log_path: "{{ snapraid_log_dir_eff }}/ansible-snapraid-{{ now(fmt='%Y-%m-%d--%H-%M-%S') }}.log"
+            snapraid_log_path: "{{ snapraid_log_dir_eff }}/ansible-snapraid-{{ snapraid_home.stdout_lines | last }}.log"
 
         - name: Look for the log directory
           ansible.builtin.stat:
