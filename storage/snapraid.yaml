@@ -1,0 +1,464 @@
+---
+# 🧩 Playbook: snapraid.yaml
+# 📘 Description:
+# Checks a SnapRAID host, then STARTS sync + scrub on it and ends right away.
+#   1. Pre-checks: every data and parity disk is mounted, no SnapRAID run is
+#      active (process, systemd unit, held lock), parity disk not too full.
+#   2. `snapraid diff` counts what changed since the last sync. When more files
+#      were removed than `snapraid_delete_threshold`, nothing is started (keeps an
+#      accidental mass delete out of the parity). After checking the delete
+#      yourself, re-run with `snapraid_force_sync=true`.
+#   3. `snapraid status` (read-only) for the current scrub state.
+#   4. Starts files/snapraid-run.sh as the transient systemd unit
+#      `snapraid_unit`: sync, then `scrub -p <plan> -o <days>`, then status.
+#      The host sends the final ntfy summary itself when the run is done.
+#   The playbook sends a "started" summary and does not wait, so neither the
+#   Ansible controller nor the network has to stay up for the hours a sync takes.
+#
+# 🔧 Notes:
+# - Needs root on the SnapRAID host (parity and content files are root-owned).
+# - Default scrub: 10 % of the blocks not checked for 10 days. For a backlog:
+#   `-e snapraid_sync=false -e snapraid_scrub_plan=new -e snapraid_scrub_max_hours=6`
+#   (the scrub stops cleanly with SIGINT after 6 h; checked blocks are kept).
+# - Paths in the SnapRAID config must not contain spaces.
+# - A dry run (--check) runs every check and reports what would be started.
+# - The full SnapRAID output goes to a log file on the host, by default
+#   ~<connecting user>/logs/snapraid/ansible-snapraid-<date>.log; this
+#   playbook's logs are removed after `snapraid_log_retention_days`.
+# - The runner script and its 0600 env file (ntfy settings) are installed to
+#   `snapraid_runner_dir` (default ~<connecting user>/scripts/snapraid).
+# - Follow a run: `journalctl -u <snapraid_unit> -f` or tail the log file.
+# - `snapraid_target` changes the default hosts (default: snapraid).
+#
+# 🧠 Example usage:
+# ansible-playbook -i inventory.yml ./storage/snapraid.yaml --check
+# ansible-playbook -i inventory.yml ./storage/snapraid.yaml
+# ansible-playbook -i inventory.yml ./storage/snapraid.yaml -e snapraid_force_sync=true
+
+- name: Reachability gate
+  ansible.builtin.import_playbook: ../common/reachability-gate.yaml
+  vars:
+    gate_default_target: "{{ snapraid_target | d('snapraid') }}"
+
+- name: SnapRAID checks and start
+  hosts: "gate_online:&{{ snapraid_target | d('snapraid') }}"
+  gather_facts: false
+  become: true
+  vars:
+    snapraid_config: /etc/snapraid.conf
+    snapraid_sync: true                 # false: scrub only
+    snapraid_scrub: true                # false: sync only
+    snapraid_delete_threshold: 1000     # removed files allowed before nothing is started
+    snapraid_force_sync: false          # start even above the threshold
+    snapraid_scrub_plan: "10"           # percent of blocks, or new / bad / full
+    snapraid_scrub_older_than: 10       # days, only used with a percent plan
+    snapraid_scrub_max_hours: 0         # 0: no time limit
+    snapraid_parity_warn_pct: 90        # parity disk usage that is reported as a warning
+    snapraid_parity_crit_pct: 98        # parity disk usage that blocks the start
+    snapraid_unit: snapraid-ansible
+    snapraid_runner_dir: ""             # empty: ~<connecting user>/scripts/snapraid
+    snapraid_log_dir: ""                # empty: ~<connecting user>/logs/snapraid
+    snapraid_log_retention_days: 90
+  tasks:
+    - name: Check and start the SnapRAID run
+      block:
+        - name: Find the home directory of the connecting user
+          ansible.builtin.command: printenv HOME
+          become: false
+          register: snapraid_home
+          changed_when: false
+          check_mode: false
+
+        - name: Work out the paths of this run
+          ansible.builtin.set_fact:
+            snapraid_log_dir_eff: "{{ snapraid_log_dir if snapraid_log_dir | length > 0 else (snapraid_home.stdout | trim) ~ '/logs/snapraid' }}"
+            snapraid_runner_dir_eff: "{{ snapraid_runner_dir if snapraid_runner_dir | length > 0 else (snapraid_home.stdout | trim) ~ '/scripts/snapraid' }}"
+
+        - name: Choose the log file of this run
+          ansible.builtin.set_fact:
+            snapraid_log_path: "{{ snapraid_log_dir_eff }}/ansible-snapraid-{{ now(fmt='%Y-%m-%d--%H-%M-%S') }}.log"
+
+        - name: Look for the log directory
+          ansible.builtin.stat:
+            path: "{{ snapraid_log_dir_eff }}"
+          register: snapraid_log_dir_stat
+
+        # Only created when missing, so the mode of an existing directory stays as it is.
+        - name: Create the log directory
+          ansible.builtin.file:
+            path: "{{ snapraid_log_dir_eff }}"
+            state: directory
+            mode: "0750"
+          # The default directory belongs to the connecting user, a custom one to root.
+          become: "{{ snapraid_log_dir | length > 0 }}"
+          check_mode: false
+          when: not snapraid_log_dir_stat.stat.exists
+
+        - name: Check that the SnapRAID config exists
+          ansible.builtin.stat:
+            path: "{{ snapraid_config }}"
+          register: snapraid_conf_stat
+
+        - name: Stop when there is no SnapRAID config
+          ansible.builtin.fail:
+            msg: "{{ snapraid_config }} does not exist"
+          when: not snapraid_conf_stat.stat.exists
+
+        - name: Check the scrub plan
+          ansible.builtin.assert:
+            that: (snapraid_scrub_plan | string) is match('^([0-9]+|new|bad|full)$')
+            fail_msg: "snapraid_scrub_plan must be a percentage or new / bad / full, got {{ snapraid_scrub_plan }}"
+            quiet: true
+
+        # --- pre-checks -------------------------------------------------------
+        - name: Read the array layout from the config
+          ansible.builtin.shell: |
+            set -o pipefail
+            grep -E '^[[:space:]]*(parity|[2-6]-parity|z-parity|data|disk|content)[[:space:]]' {{ snapraid_config | quote }} |
+            while read -r kind a b; do
+              case "$kind" in
+                data|disk) name=$a; path=$b; dir=$b ;;
+                content)   name=content; path=$a; dir=$(dirname "$a") ;;
+                *)         name=$kind; path=${a%%,*}; dir=$(dirname "$path") ;;
+              esac
+              exists=0; [ -d "$dir" ] && exists=1
+              target=$(findmnt -n -o TARGET -T "$dir" 2>/dev/null || true)
+              printf '%s|%s|%s|%s|%s|%s\n' "$kind" "$name" "$path" "$dir" "$exists" "$target"
+            done
+          args:
+            executable: /bin/bash
+          register: snapraid_layout_raw
+          changed_when: false
+          check_mode: false
+
+        - name: Turn the layout into a list
+          ansible.builtin.set_fact:
+            snapraid_layout: >-
+              {%- set out = [] -%}
+              {%- for line in snapraid_layout_raw.stdout_lines if line.count('|') == 5 -%}
+              {%- set f = line.split('|') -%}
+              {%- set _ = out.append({'kind': f[0], 'name': f[1], 'path': f[2], 'dir': f[3], 'exists': f[4] == '1',
+                                      'target': f[5] | trim}) -%}
+              {%- endfor -%}
+              {{ out }}
+
+        - name: Pick the data and parity disks
+          ansible.builtin.set_fact:
+            snapraid_array_disks: "{{ snapraid_layout | rejectattr('kind', 'equalto', 'content') | list }}"
+            snapraid_parity_disks: "{{ snapraid_layout | selectattr('kind', 'search', 'parity') | list }}"
+
+        - name: Stop when a data or parity disk is not mounted
+          ansible.builtin.fail:
+            msg: >-
+              Not mounted (missing, or on the root file system):
+              {{ snapraid_array_disks | rejectattr('exists') | map(attribute='name') | list
+                 + (snapraid_array_disks | selectattr('exists') | selectattr('target', 'in', ['', '/']) | map(attribute='name') | list) }}
+          when: >-
+            snapraid_array_disks | length == 0
+            or snapraid_array_disks | rejectattr('exists') | list | length > 0
+            or snapraid_array_disks | selectattr('target', 'in', ['', '/']) | list | length > 0
+
+        - name: Stop when a content directory is missing
+          ansible.builtin.fail:
+            msg: "Missing content directory: {{ snapraid_layout | selectattr('kind', 'equalto', 'content') | rejectattr('exists') | map(attribute='dir') | list }}"
+          when: snapraid_layout | selectattr('kind', 'equalto', 'content') | rejectattr('exists') | list | length > 0
+
+        - name: Look for a SnapRAID run that is still active
+          ansible.builtin.shell: |
+            set -o pipefail
+            pgrep -a -x snapraid | sed 's/^/process: /' || true
+            if systemctl is-active --quiet {{ snapraid_unit | quote }}; then echo "unit {{ snapraid_unit }} is active"; fi
+            {% for c in snapraid_layout | selectattr('kind', 'equalto', 'content') %}
+            if [ -e {{ (c.path ~ '.lock') | quote }} ] && ! flock -n {{ (c.path ~ '.lock') | quote }} true; then echo "lock held: {{ c.path }}.lock"; fi
+            {% endfor %}
+          args:
+            executable: /bin/bash
+          register: snapraid_active
+          changed_when: false
+          check_mode: false
+
+        - name: Stop when SnapRAID is already running
+          ansible.builtin.fail:
+            msg: "A SnapRAID run is active: {{ snapraid_active.stdout_lines | join('; ') }}"
+          when: snapraid_active.stdout | trim | length > 0
+
+        - name: Measure the parity disks
+          ansible.builtin.shell: |
+            set -o pipefail
+            {% for p in snapraid_parity_disks %}
+            df -P -B1 {{ p.dir | quote }} | awk -v n={{ p.name | quote }} 'NR == 2 {sub("%", "", $5); print n "|" $5 "|" $4}'
+            {% endfor %}
+          args:
+            executable: /bin/bash
+          register: snapraid_parity_raw
+          changed_when: false
+          check_mode: false
+
+        - name: Check the parity free space
+          ansible.builtin.set_fact:
+            snapraid_parity: >-
+              {%- set out = [] -%}
+              {%- for line in snapraid_parity_raw.stdout_lines if line.count('|') == 2 -%}
+              {%- set f = line.split('|') -%}
+              {%- set _ = out.append({'name': f[0], 'pct': f[1] | int, 'free': f[2] | int}) -%}
+              {%- endfor -%}
+              {{ out }}
+
+        - name: Stop when a parity disk is nearly full
+          ansible.builtin.fail:
+            msg: >-
+              Parity disk usage at or above {{ snapraid_parity_crit_pct }} %:
+              {{ snapraid_parity | selectattr('pct', '>=', snapraid_parity_crit_pct | int) | map(attribute='name') | list }}
+          when: snapraid_parity | selectattr('pct', '>=', snapraid_parity_crit_pct | int) | list | length > 0
+
+        # --- diff ---------------------------------------------------------------
+        - name: Compare the array with the last sync (snapraid diff)
+          ansible.builtin.shell: |
+            echo "=== snapraid diff $(date '+%F %T')" >> {{ snapraid_log_path | quote }}
+            snapraid -c {{ snapraid_config | quote }} diff >> {{ snapraid_log_path | quote }} 2>&1
+          args:
+            executable: /bin/bash
+          register: snapraid_diff
+          changed_when: false
+          # 0 = nothing changed, 2 = a sync is needed
+          failed_when: snapraid_diff.rc not in [0, 2]
+          check_mode: false
+
+        - name: Read the diff summary
+          ansible.builtin.shell: |
+            set -o pipefail
+            tail -c 4000 {{ snapraid_log_path | quote }} | tr '\r' '\n'
+          args:
+            executable: /bin/bash
+          register: snapraid_diff_tail
+          changed_when: false
+          check_mode: false
+
+        - name: Count the changes and decide what to start
+          ansible.builtin.set_fact:
+            snapraid_diff_counts:
+              added: "{{ snapraid_diff_tail.stdout | regex_findall('^\\s*(\\d+) added$', multiline=True) | last | d('0') | int }}"
+              removed: "{{ snapraid_diff_tail.stdout | regex_findall('^\\s*(\\d+) removed$', multiline=True) | last | d('0') | int }}"
+              updated: "{{ snapraid_diff_tail.stdout | regex_findall('^\\s*(\\d+) updated$', multiline=True) | last | d('0') | int }}"
+              moved: "{{ snapraid_diff_tail.stdout | regex_findall('^\\s*(\\d+) moved$', multiline=True) | last | d('0') | int }}"
+            snapraid_sync_needed: "{{ snapraid_diff.rc == 2 }}"
+
+        - name: Hold everything back when too many files were removed
+          ansible.builtin.set_fact:
+            snapraid_sync_blocked: >-
+              {{ (snapraid_sync | bool) and (snapraid_sync_needed | bool)
+                 and (snapraid_diff_counts.removed | int) > (snapraid_delete_threshold | int)
+                 and not (snapraid_force_sync | bool) }}
+            snapraid_run_sync: "{{ (snapraid_sync | bool) and (snapraid_sync_needed | bool) }}"
+
+        # --- current state --------------------------------------------------------
+        - name: Read the array status (snapraid status)
+          ansible.builtin.shell: |
+            set -o pipefail
+            snapraid -c {{ snapraid_config | quote }} status 2>&1 | tr '\r' '\n'
+          args:
+            executable: /bin/bash
+          register: snapraid_status
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Pick the numbers out of the status
+          ansible.builtin.set_fact:
+            snapraid_unscrubbed: "{{ snapraid_status.stdout | regex_findall('(\\d+)% of the array is not scrubbed') | last | d('0' if 'scrubbed' in snapraid_status.stdout else '?') }}"
+            snapraid_ages: "{{ snapraid_status.stdout | regex_findall('oldest block was scrubbed (\\d+) days ago, the median (\\d+)') | last | d(['?', '?']) }}"
+            snapraid_errors: >-
+              {{ '0' if 'No error detected' in snapraid_status.stdout
+                 else (snapraid_status.stdout | regex_findall('(\\d+) errors') | last | d('?')) }}
+
+        # --- start ------------------------------------------------------------------
+        - name: Build the scrub arguments
+          ansible.builtin.set_fact:
+            snapraid_scrub_args: >-
+              -p {{ snapraid_scrub_plan | string }}{{
+                (' -o ' ~ (snapraid_scrub_older_than | int)) if (snapraid_scrub_plan | string) is match('^[0-9]+$') else '' }}
+            snapraid_start: "{{ not (snapraid_sync_blocked | bool) and ((snapraid_run_sync | bool) or (snapraid_scrub | bool)) }}"
+
+        - name: Install the runner script
+          ansible.builtin.copy:
+            src: files/snapraid-run.sh
+            dest: "{{ snapraid_runner_dir_eff }}/ansible-snapraid-run.sh"
+            owner: root
+            group: root
+            mode: "0755"
+          when: snapraid_start | bool
+
+        - name: Write the ntfy settings for the runner
+          ansible.builtin.copy:
+            content: |
+              NTFY_SERVER="{{ notify_ntfy_server | d(lookup('ansible.builtin.env', 'NTFY_SERVER'), true) }}"
+              NTFY_TOPIC="{{ notify_ntfy_topic | d(lookup('ansible.builtin.env', 'NTFY_TOPIC'), true) | d('ansible', true) }}"
+              NTFY_TOKEN="{{ notify_ntfy_token | d(lookup('ansible.builtin.env', 'NTFY_TOKEN'), true) }}"
+            dest: "{{ snapraid_runner_dir_eff }}/ansible-snapraid.env"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when: snapraid_start | bool
+
+        - name: Start sync and scrub as a systemd unit
+          ansible.builtin.command:
+            argv:
+              - systemd-run
+              - "--unit={{ snapraid_unit }}"
+              - --collect
+              - "--description=SnapRAID sync and scrub (started by Ansible)"
+              - "--property=EnvironmentFile={{ snapraid_runner_dir_eff }}/ansible-snapraid.env"
+              - "--setenv=SR_CONFIG={{ snapraid_config }}"
+              - "--setenv=SR_LOG={{ snapraid_log_path }}"
+              - "--setenv=SR_HOST={{ inventory_hostname }}"
+              - "--setenv=SR_SYNC={{ '1' if snapraid_run_sync | bool else '0' }}"
+              - "--setenv=SR_SCRUB={{ '1' if snapraid_scrub | bool else '0' }}"
+              - "--setenv=SR_SCRUB_ARGS={{ snapraid_scrub_args }}"
+              - "--setenv=SR_SCRUB_MAX_HOURS={{ snapraid_scrub_max_hours | int }}"
+              - "{{ snapraid_runner_dir_eff }}/ansible-snapraid-run.sh"
+          register: snapraid_started
+          changed_when: true
+          when:
+            - snapraid_start | bool
+            - not ansible_check_mode
+
+        - name: Read the state of the unit
+          ansible.builtin.systemd_service:
+            name: "{{ snapraid_unit }}"
+          register: snapraid_unit_state
+          when: snapraid_started is changed
+
+        - name: Stop when the unit did not start
+          ansible.builtin.fail:
+            msg: >-
+              {{ snapraid_unit }} is not running ({{ snapraid_unit_state.status.ActiveState | d('?') }}/{{ snapraid_unit_state.status.Result | d('?') }}),
+              see journalctl -u {{ snapraid_unit }} and {{ snapraid_log_path }}
+          when:
+            - snapraid_started is changed
+            - snapraid_unit_state.status.ActiveState | d('') != 'active'
+
+        - name: Find old logs of this playbook
+          ansible.builtin.find:
+            paths: "{{ snapraid_log_dir_eff }}"
+            patterns: "ansible-snapraid-*.log"
+            age: "{{ snapraid_log_retention_days | int }}d"
+          register: snapraid_old_logs
+
+        - name: Remove old logs of this playbook
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ snapraid_old_logs.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+
+      rescue:
+        - name: Remember where it failed
+          ansible.builtin.set_fact:
+            snapraid_failed_task: "{{ ansible_failed_task.name | d('unknown task') }}"
+            snapraid_failed_msg: >-
+              {{ ansible_failed_result.msg | d('') }}{{
+                (' (rc ' ~ ansible_failed_result.rc ~ ')') if ansible_failed_result.rc is defined else '' }}
+
+      always:
+        - name: Record the result for the summary
+          ansible.builtin.set_fact:
+            snapraid_result:
+              failed: "{{ snapraid_failed_task is defined }}"
+              failed_task: "{{ snapraid_failed_task | d('') }}"
+              failed_msg: "{{ snapraid_failed_msg | d('') | trim }}"
+              # failed | held | nothing | dry | started
+              state: >-
+                {{ 'failed' if snapraid_failed_task is defined
+                   else 'held' if (snapraid_sync_blocked | d(false) | bool)
+                   else 'nothing' if not (snapraid_start | d(false) | bool)
+                   else 'dry' if ansible_check_mode
+                   else 'started' }}
+              run_sync: "{{ snapraid_run_sync | d(false) }}"
+              run_scrub: "{{ snapraid_scrub | bool }}"
+              scrub_args: "{{ snapraid_scrub_args | d('') }}"
+              max_hours: "{{ snapraid_scrub_max_hours | int }}"
+              diff: "{{ snapraid_diff_counts | d({}) }}"
+              threshold: "{{ snapraid_delete_threshold }}"
+              disks: "{{ snapraid_array_disks | d([]) | map(attribute='name') | list }}"
+              parity: "{{ snapraid_parity | d([]) }}"
+              unscrubbed: "{{ snapraid_unscrubbed | d('?') }}"
+              oldest: "{{ snapraid_ages[0] | d('?') }}"
+              median: "{{ snapraid_ages[1] | d('?') }}"
+              errors: "{{ snapraid_errors | d('?') | trim }}"
+              unit: "{{ snapraid_unit }}"
+              log: "{{ snapraid_log_path | d('') }}"
+
+- name: Send the summary
+  hosts: localhost
+  gather_facts: false
+  vars:
+    sr_group: "{{ snapraid_target | d('snapraid') }}"
+    sr_warn_pct: "{{ snapraid_parity_warn_pct | d(90) | int }}"
+    sr_hosts: "{{ groups['gate_online'] | d([]) | intersect(groups[sr_group] | d([])) | sort }}"
+    sr_offline: "{{ groups['gate_offline'] | d([]) | intersect(groups[sr_group] | d([])) | sort }}"
+    sr_done: "{{ sr_hosts | map('extract', hostvars) | selectattr('snapraid_result', 'defined') | map(attribute='inventory_hostname') | list }}"
+    sr_results: "{{ sr_done | map('extract', hostvars) | map(attribute='snapraid_result') | list }}"
+    sr_lost: "{{ sr_hosts | difference(sr_done) }}"
+    sr_failed: "{{ sr_results | selectattr('failed') | list | length > 0 }}"
+    sr_attention: >-
+      {{ sr_results | rejectattr('errors', 'in', ['0', '?']) | list | length > 0
+         or sr_results | selectattr('state', 'equalto', 'held') | list | length > 0
+         or sr_results | map(attribute='parity') | flatten | selectattr('pct', '>=', sr_warn_pct | int) | list | length > 0 }}
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        notify_title: "SnapRAID"
+        notify_priority: "{{ 5 if sr_results | rejectattr('errors', 'in', ['0', '?']) | list | length > 0 else (4 if (sr_failed or sr_attention or sr_lost | length > 0 or sr_offline | length > 0) else 3) }}"
+        notify_tags: ["floppy_disk"]
+        notify_message: |-
+          {% for h in sr_done %}
+          {% set r = hostvars[h].snapraid_result %}
+          {% set what = ('sync + scrub' if (r.run_sync | bool and r.run_scrub | bool) else ('sync' if r.run_sync | bool else 'scrub ' ~ r.scrub_args)) %}
+          {% if r.state == 'failed' %}
+          ❌ {{ h }}: nothing started, failed at "{{ r.failed_task }}"
+          - {{ r.failed_msg }}
+          {% elif r.state == 'held' %}
+          ⛔ {{ h }}: nothing started, {{ r.diff.removed }} files removed (threshold {{ r.threshold }}). Check them, then re-run with snapraid_force_sync=true
+          {% elif r.state == 'nothing' %}
+          ✅ {{ h }}: nothing to sync, scrub off
+          {% elif r.state == 'dry' %}
+          🧪 {{ h }}: would start {{ what }} (dry run)
+          {% else %}
+          ▶️ {{ h }}: {{ what }} started as unit {{ r.unit }}; the host sends the final summary
+          {% endif %}
+          {% if r.diff %}
+          - diff: {{ r.diff.added }} added, {{ r.diff.removed }} removed, {{ r.diff.updated }} updated, {{ r.diff.moved }} moved
+          {% endif %}
+          {% if r.disks | length > 0 %}
+          - disks: {{ r.disks | length }} mounted ({{ r.disks | join(', ') }})
+          {% endif %}
+          {% for p in r.parity %}
+          - {{ p.name }}: {{ p.pct }} % used, {{ (p.free / 1e12) | round(1) }} TB free{{ ' ⚠️' if p.pct >= sr_warn_pct | int else '' }}
+          {% endfor %}
+          {% if r.unscrubbed != '?' or r.errors != '?' %}
+          - array now: {{ r.unscrubbed }} % not scrubbed, oldest {{ r.oldest }} d, median {{ r.median }} d, {{ 'no errors' if r.errors == '0' else ('🚨 ' ~ r.errors ~ ' errors' if r.errors != '?' else 'error count unknown') }}
+          {% endif %}
+          {% if r.log %}
+          - log: {{ r.log }}
+          {% endif %}
+          {% endfor %}
+          {% for h in sr_lost %}
+          ❌ {{ h }}: failed before a result was recorded, see the run log
+          {% endfor %}
+          {% for h in sr_offline %}
+          ⏭ {{ h }}: skipped ({{ hostvars[h].gate_reason }})
+          {% endfor %}
+          {% if (sr_done + sr_lost + sr_offline) | length == 0 %}
+          No host in the group "{{ sr_group }}".
+          {% endif %}
+
+    - name: Notify
+      ansible.builtin.include_role:
+        name: notify
+
+    - name: Mark the run as failed when a host failed
+      ansible.builtin.fail:
+        msg: "SnapRAID checks failed, see the summary above."
+      when: sr_failed or sr_lost | length > 0
